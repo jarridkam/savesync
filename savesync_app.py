@@ -1298,7 +1298,7 @@ class App:
                                                   ("addr", "Address", 180), ("games", "Games", 300)))
 
         # Activity: the sync log, live.
-        inner, _ = self.card(page, "\U0001F4DD  Activity", expand=True)
+        inner, _ = self.card(page, "✎  Activity", expand=True)
         box = self.bordered(inner, PAL["log_bg"])
         box.pack_target.pack(fill="both", expand=True, pady=(8, 0))
         self.activity = tk.Text(box, height=4, wrap="word", borderwidth=0, highlightthickness=0,
