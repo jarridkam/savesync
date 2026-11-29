@@ -75,8 +75,13 @@ class Run:
 
 # --------------------------------------------------------------------------- TES3 (OpenMW, Morrowind)
 
+def _clean(text: str, limit=200) -> str:
+    """Text read from a save file, headed for a list or the terminal: printable only, short."""
+    return "".join(ch for ch in text[:limit] if ch.isprintable()).strip()
+
+
 def _cstr(b: bytes) -> str:
-    return b.split(b"\0", 1)[0].decode("cp1252", "replace").strip()
+    return _clean(b.split(b"\0", 1)[0].decode("cp1252", "replace"))
 
 
 def read_tes3(f, save: Save) -> bool:
@@ -149,7 +154,7 @@ def read_creation(f, save: Save) -> bool:
 
     def wstr():
         n = struct.unpack("<H", f.read(2))[0]
-        return f.read(n).decode("utf-8", "replace").strip()
+        return _clean(f.read(n).decode("utf-8", "replace"))
     try:
         u32(), u32(), u32()                      # header size, version, save number
         save.name = wstr()

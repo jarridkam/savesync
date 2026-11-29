@@ -124,12 +124,26 @@ def list_hash(port) -> str:
     return hashlib.sha256(json.dumps(port, sort_keys=True).encode()).hexdigest()
 
 
+def safe_value(value) -> bool:
+    """A string from the shared list that may go into openmw.cfg as one value: no line breaks."""
+    return isinstance(value, str) and value and not any(c in value for c in "\r\n\0")
+
+
+def safe_rel(rel) -> bool:
+    """A mod folder name from the shared list: a plain relative path inside the mods folder."""
+    return (safe_value(rel) and "\\" not in rel and ":" not in rel
+            and all(part not in ("", ".", "..") for part in rel.split("/")))
+
+
 def local_lines(port, mods_root: Path, base):
     """Turn a portable mod list back into (key, value) lines for this device.
-    Returns (lines, problems)."""
+    Returns (lines, problems). Entries that could put something odd in openmw.cfg are left out."""
     lines, problems = [], []
     for e in port.get("data", []):
         if "mods" in e:
+            if not safe_rel(e["mods"]):
+                log.warning("OpenMW mods: leaving out a mod folder with an unsafe name: %r", str(e["mods"])[:80])
+                continue
             lines.append(("data", quote(str(mods_root.joinpath(*e["mods"].split("/"))))))
         elif e.get("base"):
             if not base:
@@ -137,15 +151,16 @@ def local_lines(port, mods_root: Path, base):
                 continue
             lines.append(("data", quote(str(base))))
         elif "token" in e:
-            lines.append(("data", quote(e["token"])))
+            if safe_value(e["token"]):
+                lines.append(("data", quote(e["token"])))
         elif "path" in e:
-            if Path(e["path"]).is_dir():
+            if safe_value(e["path"]) and Path(e["path"]).is_dir():
                 lines.append(("data", quote(e["path"])))
             else:
                 log.warning("OpenMW mods: leaving out %s (it's outside the mods folder and isn't on "
-                            "this device)", e["path"])
+                            "this device)", str(e.get("path"))[:80])
     for key in MANAGED_KEYS[1:]:
-        lines += [(key, v) for v in port.get(key, []) if isinstance(v, str) and "\n" not in v]
+        lines += [(key, v) for v in port.get(key, []) if safe_value(v)]
     return lines, problems
 
 
@@ -202,7 +217,7 @@ def scope_from(mods_root: Path):
     data = read_shared(mods_root)
     if not data:
         return []
-    return [e["mods"] for e in data["list"]["data"] if isinstance(e.get("mods"), str) and e["mods"]]
+    return [e["mods"] for e in data["list"]["data"] if safe_rel(e.get("mods"))]
 
 
 def count_files(path: Path) -> int:

@@ -303,7 +303,8 @@ them, or use the port as a way in. In short:
 - **Nothing happens without the pairing code.** Every request and reply carries a
   signature (HMAC-SHA256) made with keys derived from the code (PBKDF2, 100,000 rounds).
   A request that isn't signed correctly is rejected from its headers alone: the body is
-  never read, nothing is stored, and the reply says only "unauthorized". The listing of
+  never read, nothing is stored, and the reply says only "unauthorized" (plus savesync's
+  version number, so a device running an older version can tell you to update). The listing of
   games, the device name and the version are only given to devices that have the code.
 - **Saves are encrypted in transit.** Request and reply bodies (save files, file lists)
   are encrypted with a per-message key, so someone recording your wifi traffic sees

@@ -268,6 +268,12 @@ def new_code() -> str:
     return format_code("".join(secrets.choice(CODE_ALPHABET) for _ in range(16)))
 
 
+# Names Windows treats as devices (CON, NUL, COM1, "con.txt"...): opening one opens the
+# device, so a peer must never be able to name a file like that. Refused on every OS, since
+# such a file could never reach a Windows device anyway.
+WIN_DEVICE_RE = re.compile(r"(?i)^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(\.[^/]*)?$")
+
+
 def ignored(name: str) -> bool:
     return name in IGNORE_NAMES or name.startswith(IGNORE_PREFIXES)
 
@@ -297,11 +303,22 @@ def slugify(name: str) -> str:
 
 
 def parse_host_port(text: str, default_port: int):
+    """'host', 'host:port' or an IP address -> (host, port). Refuses what can't be an address."""
     text = text.strip()
+    host, port = text, default_port
     if text.count(":") == 1:
-        host, port = text.rsplit(":", 1)
-        return host, int(port)
-    return text, default_port
+        host, port_text = text.rsplit(":", 1)
+        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+            raise SyncError(f"'{port_text}' isn't a port number (1-65535)")
+        port = int(port_text)
+    if not host or not re.match(r"^[A-Za-z0-9.\-]+$|^[0-9A-Fa-f:.\[\]]+$", host):
+        raise SyncError(f"'{text}' isn't an address. Use a name like mypc, or an IP like 192.168.1.20")
+    if re.match(r"^[0-9.]+$", host):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise SyncError(f"'{host}' isn't a valid IP address")
+    return host, port
 
 
 # --------------------------------------------------------------------------- config
@@ -407,9 +424,19 @@ class Folder:
     def find_copy(self, sha, size, local=None):
         """A file on this device with exactly this content, to copy instead of downloading:
         another file in this folder (a rename) or one in reuse_dirs(). None if there's none."""
-        for rel, e in (local or {}).items():
+        if local is None:
+            # No fresh scan (a peer is pushing): the hash cache knows this folder's files
+            # without a walk; a stale entry is caught by the size check here and the sha after.
+            self._load_hashes()
+            local = {rel: {"sha256": d} for (rel, s_, _), d in self._hashes.items() if s_ == size}
+        for rel, e in local.items():
             if e["sha256"] == sha:
-                return self.resolve(rel)
+                try:
+                    p = self.resolve(rel)
+                    if os.stat(p).st_size == size:
+                        return p
+                except (OSError, SyncError):
+                    pass
         dirs = self.reuse_dirs()
         if not dirs:
             return None
@@ -602,7 +629,7 @@ class Folder:
     def resolve(self, rel: str) -> Path:
         parts = rel.split("/")
         if (not rel or "\\" in rel or ":" in rel or "\x00" in rel
-                or any(p in ("", ".", "..") or ignored(p) for p in parts)):
+                or any(p in ("", ".", "..") or ignored(p) or WIN_DEVICE_RE.match(p) for p in parts)):
             raise SyncError(f"refusing unsafe path {rel!r}")
         target = self.root.joinpath(*parts)
         root_real = os.path.realpath(self.root)
@@ -1071,15 +1098,17 @@ class HttpPeer:
             "X-Savesync-From": urllib.parse.quote(self.cfg.device_name),
             "Content-Length": str(len(body)),
         }
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        conn = None
         try:
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
             conn.request(method, target, body=body or None, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
         except (OSError, http.client.HTTPException) as e:
             raise PeerUnreachable(f"can't reach {self.label}: {e}") from e
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
         if resp.status in (401, 413):
             theirs = clean_text(resp.getheader("X-Savesync-Version", "") or "?")
             if theirs != str(VERSION):
@@ -1769,7 +1798,13 @@ def cmd_find(args, home):
     Config(home)  # must be set up first
     if args.list:  # just show what would be found
         gf = load_gamefinder()
-        for game in gf.search_games(args.term or ""):
+        if len(gf.norm(args.term or "")) < 2:
+            raise SyncError("Give at least two letters of the game's name, e.g. `find --list stardew`")
+        games = gf.search_games(args.term)
+        if not games:
+            print(f"No installed games match '{args.term}'. Try a shorter part of the name, or sync a folder "
+                  f"by hand: add-game NAME FOLDER")
+        for game in games:
             print(f"{game.name}  [{game.source}]")
             cands = gf.find_save_folders(game)
             for c in cands[:3]:
@@ -1974,8 +2009,11 @@ def cmd_openmw_mods(args, home):
             cfg.raw.get("games", {}).pop(name, None)
             cfg.raw["no_backups"] = [g for g in cfg.raw.get("no_backups", []) if g != name]
         Config.write(home, cfg.raw)
-        print("Stopped syncing OpenMW mods (files and openmw.cfg are left as they are).")
-        restart_hint()
+        if name:
+            print("Stopped syncing OpenMW mods (files and openmw.cfg are left as they are).")
+            restart_hint()
+        else:
+            print("OpenMW mod sync wasn't on. It now stays off until you run: openmw-mods setup")
     else:
         cfg = Config(home)
         if not cfg.openmw:
@@ -2013,6 +2051,7 @@ def cmd_remove_game(args, home):
 
 def cmd_add_peer(args, home):
     cfg = Config(home)
+    parse_host_port(args.host, HTTP_PORT)     # just checks it looks like an address
     if args.host not in cfg.raw.setdefault("peers", []):
         cfg.raw["peers"].append(args.host)
     Config.write(home, cfg.raw)
@@ -2085,6 +2124,8 @@ def game_runs(cfg, name):
 def cmd_runs(args, home):
     cfg = Config(home)
     names = [args.game] if args.game else sorted(cfg.games)
+    if not names:
+        print("No games yet. Find one with: savesync.py find")
     for name in names:
         if name not in cfg.games:
             raise SyncError(f"No game called {name!r}. Games: {', '.join(sorted(cfg.games)) or 'none'}")
@@ -2109,6 +2150,8 @@ def cmd_status(args, home):
             print(f"  {name:12} {len(list(f._walk())):4} files  {f.root}")
         else:
             print(f"  {name:12}  missing  {f.root}")
+    if not cfg.games:
+        print("  none yet (run: savesync.py find)")
     if cfg.vault_host:
         print(f"Vault host: {cfg.vault_host[0]}:{cfg.vault_host[1]} (set by hand)")
     if cfg.vault:

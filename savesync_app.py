@@ -1258,6 +1258,7 @@ class App:
 
         page = tk.Frame(self.body, bg=PAL["page"], padx=20, pady=16)
         page.pack(fill="both", expand=True)
+        short = self.root.winfo_screenheight() < 900     # a small laptop: tighter lists, and the page scrolls
 
         # Bottom bar first, so it can never be pushed off the window.
         bar = tk.Frame(page, bg=PAL["page"])
@@ -1272,13 +1273,32 @@ class App:
         self.sound_btn.pack(side="right", padx=(0, 8))
         self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
+        if short:
+            # The cards don't fit a 768-px screen, so they sit in a scrolling area (mouse wheel works).
+            scroller = tk.Canvas(page, bg=PAL["page"], highlightthickness=0, borderwidth=0)
+            sb = self.ttk.Scrollbar(page, orient="vertical", command=scroller.yview)
+            scroller.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            scroller.pack(side="left", fill="both", expand=True)
+            cards = tk.Frame(scroller, bg=PAL["page"])
+            cards_item = scroller.create_window((0, 0), window=cards, anchor="nw")
+            cards.bind("<Configure>", lambda e: scroller.configure(scrollregion=scroller.bbox("all")))
+            scroller.bind("<Configure>", lambda e: scroller.itemconfigure(cards_item, width=e.width))
+
+            def wheel(e):
+                if scroller.winfo_exists():
+                    scroller.yview_scroll(-1 if (e.delta > 0 or e.num == 4) else 1, "units")
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.root.bind_all(seq, wheel)
+            page = cards
+
         # Games
         inner, row = self.card(page, "  Games being synced", icon=self.sprite("pad.png", SPRITE_PAD))
         self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=(8, 0))
         self.btn(row, "Runs…", self.show_runs).pack(side="left", padx=8)
         self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
-        self.games = GloveList(self, inner, 3, (("game", "Game", 150), ("folder", "Save folder", 400),
+        self.games = GloveList(self, inner, 2 if short else 3, (("game", "Game", 150), ("folder", "Save folder", 400),
                                                 ("files", "Saves", 60), ("changed", "Last changed", 130)))
 
         # Vault
@@ -1295,14 +1315,14 @@ class App:
         self.devices_note.pack(side="left", padx=4)
         if IS_WIN:
             self.bg(ss.windows_firewall_ok, self.show_firewall, lambda e: None)
-        self.devices = GloveList(self, inner, 2, (("name", "Name", 170), ("kind", "Type", 80),
+        self.devices = GloveList(self, inner, 1 if short else 2, (("name", "Name", 170), ("kind", "Type", 80),
                                                   ("addr", "Address", 180), ("games", "Games", 300)))
 
         # Activity: the sync log, live.
         inner, _ = self.card(page, "✎  Activity", expand=True)
         box = self.bordered(inner, PAL["log_bg"])
         box.pack_target.pack(fill="both", expand=True, pady=(8, 0))
-        self.activity = tk.Text(box, height=4, wrap="word", borderwidth=0, highlightthickness=0,
+        self.activity = tk.Text(box, height=3 if short else 4, wrap="word", borderwidth=0, highlightthickness=0,
                                 padx=10, pady=8, font=self.f_mono, bg=PAL["log_bg"], fg=PAL["log_fg"],
                                 insertbackground=PAL["log_fg"], selectbackground=PAL["select"])
         for tag, color in (("dim", PAL["log_dim"]), ("time", PAL["log_dim"]), ("in", PAL["ok"]),
@@ -1420,11 +1440,15 @@ class App:
                 self.games.add("", iid=name, tags=("bad",),
                                values=(name, gf.pretty(folder.root), "", "folder missing"))
         if not cfg.games:
-            self.games.add("", iid="", tags=("muted",),
+            # (an empty iid would be the tree's root item: Tk refuses it and the rest of the
+            # window never gets built, so the placeholder gets a name of its own)
+            self.games.add("", iid="(none)", tags=("muted",),
                            values=("", "No games yet. Click Add game… and search for one.", "", ""))
         for iid in sel:
             if tree.exists(iid):
                 tree.selection_set(iid)
+        if not tree.selection() and len(cfg.games) == 1:
+            tree.selection_set(next(iter(cfg.games)))   # one game: the buttons just work on it
         self.games.point()
 
     def refresh_status(self):
@@ -1557,7 +1581,8 @@ class App:
         AddDeviceDialog(self)
 
     def selected_game(self):
-        sel = [s for s in self.games.tree.selection() if s]
+        games = self.config().games
+        sel = [s for s in self.games.tree.selection() if s in games]
         return sel[0] if sel else None
 
     def remove_game(self):
