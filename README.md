@@ -299,7 +299,10 @@ them, or use the port as a way in. In short:
   sends 10 bad requests within a minute is ignored for a minute.
 - **File paths are checked.** A device with the code can only read and write files
   inside the save folders you chose (and inside the vault), never anywhere else. Paths
-  with `..`, drive letters or backslashes are refused.
+  with `..`, drive letters or backslashes are refused. One exception: with OpenMW mod
+  sync on, the mod folders your `openmw.cfg` used before setup are also searched for
+  files to reuse, so a device with the code can get a copy of a file from them if it
+  knows that file's SHA-256 hash.
 - **No surprises in the logs.** Names and text sent by other devices are trimmed to
   printable characters before they're logged or shown.
 
