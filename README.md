@@ -15,8 +15,8 @@ on any save you make reaches your other devices within about 30 seconds.
   every message is signed and encrypted with it, and anything from outside your home
   network or VPN is ignored. See [Security](#security).
 
-OpenMW saves only load if both devices have the same mod list. This USB stick
-setup takes care of that.
+OpenMW saves only load if both devices have the same mod list, so savesync can sync
+OpenMW's mods and mod list too. See [OpenMW mods](#openmw-mods).
 
 ## Get it
 
@@ -176,6 +176,7 @@ arrived and you don't see it, back out of the menu and open it again.
 | `add-game NAME FOLDER` | Sync a folder by hand |
 | `remove-game NAME` | Stop syncing a game (its files are left alone) |
 | `add-peer 192.168.1.20` | Always try this address too, for networks that block auto-discovery |
+| `openmw-mods setup` / `status` / `off` | Sync OpenMW's mods and mod list too (see [OpenMW mods](#openmw-mods)) |
 | `uninstall-autostart` | Stop starting at login |
 | `install-shortcut` / `uninstall-shortcut` | Add or remove the savesync app icon |
 
@@ -215,6 +216,37 @@ its whole `SaveVault` folder to the new host, including the hidden
 `.savesync-vault.json`, run `vault host <that folder>` there, and run `vault off` on
 the old host. The vault keeps its identity, so nothing is re-synced or lost. (If you
 start with an empty vault instead, the devices just fill it up again.)
+
+## OpenMW mods
+
+OpenMW saves only load with the same mods in the same order, so savesync can keep the
+mods and the mod list the same on every device too. In the app click **OpenMW mods…**
+(or run `python3 savesync.py openmw-mods setup`) on each device, starting with the one
+whose mod setup you want to keep.
+
+- **The mods** are synced like a game named `openmw-mods`: the folder holding your mod
+  folders (found from your `openmw.cfg`, e.g. `Documents\Morrowind-Mods`). Only the mod
+  folders your mod list uses are synced, so old copies and downloaded archives stay put.
+  Overwritten mod files aren't copied to backups first (they'd fill the disk).
+- **The mod list** (`data=`, `content=`, `fallback-archive=` and `groundcover=` in
+  `openmw.cfg`) can't be copied as a file, because its paths differ between a PC and a
+  Mac. savesync writes it to `savesync-openmw-modlist.json` in the mods folder with
+  paths relative to it, and the base game's `Data Files` as "the base game". When a
+  newer list arrives, savesync rewrites that device's `openmw.cfg` with its own paths,
+  once the mods it needs have arrived. Everything else in `openmw.cfg` is left alone,
+  and the old file is kept as `openmw.cfg.savesync-<date-time>.bak`.
+- **Change mods on either device.** Edit the mod list in the OpenMW launcher (or by
+  hand) and the other devices follow. A mod you take out of the list stops syncing but
+  isn't deleted anywhere.
+- **The base game isn't synced.** Each device needs its own Morrowind (Steam, GOG...).
+  If savesync can't find its `Data Files`, run
+  `openmw-mods setup --base "/path/to/Morrowind/Data Files"`.
+- The first sync copies all your mods, which can be several GB; it runs in the
+  background, and saves keep syncing first.
+
+Check on it with `python3 savesync.py openmw-mods status`; stop with `openmw-mods off`.
+Large files (over 16 MB, such as `.bsa` archives) travel in pieces, which needs this
+savesync version on both devices.
 
 ## Sharing savesync with other people
 

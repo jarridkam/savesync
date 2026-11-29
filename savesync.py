@@ -27,6 +27,7 @@ Commands:
   vault use DIR        use a vault folder on a network drive / NAS
   vault connect HOST   always sync through the vault at HOST[:PORT] (no auto-discovery needed)
   vault off            stop hosting or using a vault
+  openmw-mods setup    also sync OpenMW's mods and mod list (load order) between devices
   install-autostart    start `serve` automatically at login (macOS, Windows, Linux)
   install-shortcut     add a savesync app you can open from Applications / Desktop / Start menu
   uninstall-autostart
@@ -57,6 +58,10 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import openmw_mods  # noqa: E402  (OpenMW mod list sync; lives next to this file)
+
 VERSION = 3                # every device must run the same major version
 HTTP_PORT = 47821          # TCP: file transfer
 DISCOVERY_PORT = 47820     # UDP: finding other devices
@@ -64,6 +69,8 @@ MTIME_TOLERANCE = 2.0      # seconds; SD cards (FAT) only keep mtimes to 2 s
 SETTLE_SECONDS = 10        # leave files alone while a game may still be writing them
 MAX_CLOCK_SKEW = 300       # reject signed messages older or newer than this
 MAX_BODY = 256 * 1024 * 1024
+CHUNK = 16 * 1024 * 1024   # files bigger than this travel in pieces (needs the "chunks" feature)
+FEATURES = ["chunks"]      # extras on top of VERSION; older devices just don't list them
 MIN_CODE_LENGTH = 12       # pairing code characters (new codes have 16)
 KDF_ITERATIONS = 100_000   # PBKDF2 rounds turning the pairing code into keys
 AUTH_FAILS_PER_MINUTE = 10 # an address gets ignored for a minute after this many bad requests
@@ -114,6 +121,14 @@ class PeerUnreachable(Exception):
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def file_sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def sign(key: bytes, *parts: str) -> str:
@@ -295,6 +310,9 @@ class Config:
         self.discovery_port = int(data.get("discovery_port", DISCOVERY_PORT))
         self.peers = list(data.get("peers", []))
         self.keep_backups = int(data.get("keep_backups", 30))
+        self.no_backups = set(data.get("no_backups", []))   # games whose overwritten files aren't copied first
+        self.openmw = data.get("openmw") or None             # OpenMW mod sync settings, see openmw_mods.py
+        self.openmw_game = self.openmw.get("game") if self.openmw else None
         self.games = {}
         for name, path in data.get("games", {}).items():
             if not GAME_NAME_RE.match(name):
@@ -328,10 +346,41 @@ class Folder:
         self.backup_root = backup_root
         self._hashes = {}
 
+    def scope(self):
+        """None = sync the whole folder. Otherwise a list of the only paths in it that sync
+        (an OpenMW mods folder syncs just the mods its mod list uses, plus the list itself)."""
+        if self.game != self.cfg.openmw_game:
+            return None
+        out = [openmw_mods.MODLIST_NAME]
+        for rel in openmw_mods.scope_from(self.root):
+            try:
+                self.resolve(rel)
+            except SyncError:
+                continue
+            out.append(rel)
+        return out
+
     def _walk(self):
         if not self.root.is_dir():
             return
-        for dirpath, dirnames, filenames in os.walk(self.root):
+        scope = self.scope()
+        if scope is None:
+            starts = [self.root]
+        else:
+            starts = []
+            for rel in sorted(set(scope)):
+                p = self.root.joinpath(*rel.split("/"))
+                if any(rel.startswith(s + "/") for s in scope):
+                    continue          # already inside another synced folder
+                if p.is_file() and not ignored(p.name):
+                    yield rel, str(p), os.stat(p)
+                elif p.is_dir():
+                    starts.append(p)
+        for start in starts:
+            yield from self._walk_dir(start)
+
+    def _walk_dir(self, start):
+        for dirpath, dirnames, filenames in os.walk(start):
             dirnames[:] = sorted(d for d in dirnames if not ignored(d))
             for fn in sorted(filenames):
                 if ignored(fn):
@@ -394,8 +443,34 @@ class Folder:
     def read(self, rel: str) -> bytes:
         return self.resolve(rel).read_bytes()
 
-    def write(self, rel: str, data: bytes, mtime: float, expect_sha):
-        """Atomically replace `rel`. `expect_sha` is the sha we believe is there now
+    def read_range(self, rel: str, offset: int, length: int) -> bytes:
+        with open(self.resolve(rel), "rb") as f:
+            f.seek(offset)
+            return f.read(length)
+
+    @property
+    def backups(self) -> bool:
+        """Keep a copy of files before overwriting them (off for big folders such as mods)."""
+        return self.game not in self.cfg.no_backups
+
+    def temp_path(self, kind="tmp", tag=None) -> Path:
+        """A scratch file inside this folder (same disk, so it can be moved into place);
+        names starting with .savesync- are never synced."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        return self.root / f".savesync-{kind}-{tag or uuid.uuid4().hex}"
+
+    def clean_parts(self, max_age=86400):
+        """Remove half-finished uploads left behind by a device that went away."""
+        try:
+            for p in self.root.glob(".savesync-part-*"):
+                if time.time() - p.stat().st_mtime > max_age:
+                    p.unlink()
+        except OSError:
+            pass
+
+    def write(self, rel: str, src, mtime: float, expect_sha):
+        """Atomically replace `rel` with `src`: bytes, or a temp file from temp_path(),
+        which is moved into place. `expect_sha` is the sha we believe is there now
         (None = file shouldn't exist); if the game changed it meanwhile we back off."""
         if not math.isfinite(mtime):
             raise SyncError("bad modification time")
@@ -405,14 +480,18 @@ class Folder:
             if (cur["sha256"] if cur else None) != expect_sha:
                 raise SyncError(f"{rel} changed during sync; will retry")
             target.parent.mkdir(parents=True, exist_ok=True)
-            if cur:
+            if cur and self.backups:
                 self._backup(rel, target, move=False)
-            tmp = target.with_name(f".savesync-tmp-{uuid.uuid4().hex}")
+            if isinstance(src, (bytes, bytearray)):
+                tmp = target.with_name(f".savesync-tmp-{uuid.uuid4().hex}")
+            else:
+                tmp = Path(src)
             try:
-                with open(tmp, "wb") as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
+                if isinstance(src, (bytes, bytearray)):
+                    with open(tmp, "wb") as f:
+                        f.write(src)
+                        f.flush()
+                        os.fsync(f.fileno())
                 os.utime(tmp, (mtime, mtime))
                 os.replace(tmp, target)
             finally:
@@ -527,21 +606,44 @@ class Vault:
 
 def store_info(store):
     return {"device": store.name, "id": store.id, "games": store.games(),
-            "vault": store.is_vault, "rev": rev_of(store.fingerprint()), "version": VERSION}
+            "vault": store.is_vault, "rev": rev_of(store.fingerprint()), "version": VERSION,
+            "features": FEATURES}
 
 
-def apply_put(folder: Folder, rel, body: bytes, mtime: float) -> str:
-    sha = sha256_hex(body)
-    with FS_LOCK:
-        cur = folder.info(rel)
-        if cur and cur["sha256"] == sha:
-            return "same"
-        if cur and cur["busy"]:
-            raise PeerRefused(409, "file is being written right now")
-        if cur and cur["mtime"] > mtime + MTIME_TOLERANCE:
-            raise PeerRefused(409, "this side has a newer copy")
-        folder.write(rel, body, mtime, cur["sha256"] if cur else None)
-    return "written"
+def apply_put(folder: Folder, rel, src, mtime: float, expect_sha=None) -> str:
+    """Store an incoming file. `src` is bytes, or a temp file in `folder` that is moved
+    into place (and removed if it isn't used). `expect_sha`, if given, is what the
+    sender says the file's sha256 is."""
+    try:
+        sha = sha256_hex(src) if isinstance(src, (bytes, bytearray)) else file_sha256(src)
+        if expect_sha is not None and sha != expect_sha:
+            raise PeerRefused(409, "file changed while it was being sent")
+        with FS_LOCK:
+            cur = folder.info(rel)
+            if cur and cur["sha256"] == sha:
+                return "same"
+            if cur and cur["busy"]:
+                raise PeerRefused(409, "file is being written right now")
+            if cur and cur["mtime"] > mtime + MTIME_TOLERANCE:
+                raise PeerRefused(409, "this side has a newer copy")
+            folder.write(rel, src, mtime, cur["sha256"] if cur else None)
+        return "written"
+    finally:
+        if not isinstance(src, (bytes, bytearray)) and Path(src).exists():
+            Path(src).unlink()
+
+
+UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _int_param(q, name):
+    try:
+        value = int(q.get(name, ""))
+    except ValueError:
+        raise SyncError(f"bad {name}")
+    if value < 0:
+        raise SyncError(f"bad {name}")
+    return value
 
 
 def apply_delete(folder: Folder, rel, sha) -> str:
@@ -671,24 +773,61 @@ def dispatch(store, method, path, q, body, sender):
     if folder is None:
         return 404, {"error": "unknown game"}, {}
     if method == "GET" and path == "/v1/manifest":
-        return 200, {"files": folder.scan()}, {}
+        return 200, {"files": folder.scan(), "scope": folder.scope()}, {}
     rel = q.get("path", "")
+    where = "vault" if store.is_vault else folder.game
+
+    if method == "PUT" and path == "/v1/part":
+        # One piece of a big upload, appended to a hidden part file. The last step is a
+        # PUT /v1/file naming the upload, which checks the whole file and moves it in place.
+        folder.resolve(rel)
+        upload = q.get("upload", "")
+        if not UPLOAD_ID_RE.match(upload):
+            raise SyncError("bad upload id")
+        offset = _int_param(q, "offset")
+        part = folder.temp_path("part", upload)
+        with FS_LOCK:
+            if offset == 0:
+                folder.clean_parts()
+                part.write_bytes(b"")
+            have = part.stat().st_size if part.exists() else -1
+            if have != offset:
+                raise PeerRefused(409, f"upload out of order (have {have} bytes)")
+            with open(part, "ab") as f:
+                f.write(body)
+        return 200, {"result": "ok"}, {}
+
     if path != "/v1/file":
         return 404, {"error": "not found"}, {}
-    where = "vault" if store.is_vault else folder.game
 
     if method == "GET":
         cur = folder.info(rel)
         if cur is None:
             return 404, {"error": "no such file"}, {}
-        return 200, folder.read(rel), {"X-Savesync-Mtime": repr(cur["mtime"])}
+        headers = {"X-Savesync-Mtime": repr(cur["mtime"])}
+        if "offset" in q:
+            length = min(_int_param(q, "length"), CHUNK)
+            return 200, folder.read_range(rel, _int_param(q, "offset"), length), headers
+        if cur["size"] > MAX_BODY:
+            raise SyncError("file too big to send in one piece; update savesync on both devices")
+        return 200, folder.read(rel), headers
 
     if method == "PUT":
         try:
             mtime = float(q.get("mtime", ""))
         except ValueError:
             raise SyncError("bad modification time")
-        result = apply_put(folder, rel, body, mtime)
+        upload = q.get("upload")
+        if upload is not None:
+            folder.resolve(rel)
+            if not UPLOAD_ID_RE.match(upload):
+                raise SyncError("bad upload id")
+            part = folder.temp_path("part", upload)
+            if not part.exists():
+                raise PeerRefused(409, "upload not found; will retry")
+            result = apply_put(folder, rel, part, mtime, q.get("sha256", ""))
+        else:
+            result = apply_put(folder, rel, body, mtime)
         if result == "written":
             log.info("%s: received %s/%s from %s", where, folder.game, rel, sender)
         return 200, {"result": result}, {}
@@ -768,22 +907,68 @@ class HttpPeer:
     def info(self):
         info = json.loads(self._request("GET", "/v1/info")[1])
         self.name = self.name or info.get("device")
+        self.features = set(info.get("features") or [])
         return info
 
     def manifest(self, game):
-        files = json.loads(self._request("GET", "/v1/manifest", {"game": game})[1]).get("files", {})
+        """(files, scope): scope is None, or the only paths the other side syncs for this game."""
+        data = json.loads(self._request("GET", "/v1/manifest", {"game": game})[1])
         good = {}
-        for rel, e in files.items():
+        for rel, e in (data.get("files") or {}).items():
             if (isinstance(e, dict) and isinstance(e.get("sha256"), str)
+                    and isinstance(e.get("size"), int)
                     and isinstance(e.get("mtime"), (int, float)) and math.isfinite(e["mtime"])):
                 good[rel] = e
-        return good
+        scope = data.get("scope")
+        if scope is not None and not (isinstance(scope, list) and all(isinstance(s, str) for s in scope)):
+            scope = []
+        return good, scope
 
-    def get(self, game, rel):
-        return self._request("GET", "/v1/file", {"game": game, "path": rel})[1]
+    def _chunked(self, size):
+        if size <= CHUNK:
+            return False
+        if "chunks" in getattr(self, "features", ()):
+            return True
+        if size > MAX_BODY:
+            raise SyncError(f"too big for {self.label}'s savesync version; update it")
+        return False
 
-    def put(self, game, rel, data, mtime):
-        self._request("PUT", "/v1/file", {"game": game, "path": rel, "mtime": repr(mtime)}, data)
+    def fetch(self, game, rel, entry, dest: Path) -> str:
+        """Download a file into `dest`; returns its sha256."""
+        h = hashlib.sha256()
+        with open(dest, "wb") as f:
+            if self._chunked(entry["size"]):
+                offset = 0
+                while offset < entry["size"]:
+                    piece = self._request("GET", "/v1/file", {"game": game, "path": rel, "offset": offset,
+                                                             "length": CHUNK})[1]
+                    if not piece:
+                        raise SyncError(f"{rel} got shorter on {self.label} mid-sync; will retry")
+                    f.write(piece)
+                    h.update(piece)
+                    offset += len(piece)
+            else:
+                data = self._request("GET", "/v1/file", {"game": game, "path": rel})[1]
+                f.write(data)
+                h.update(data)
+        return h.hexdigest()
+
+    def send(self, game, rel, src: Path, entry):
+        """Upload a local file whose manifest entry is `entry`."""
+        params = {"game": game, "path": rel, "mtime": repr(entry["mtime"])}
+        if not self._chunked(entry["size"]):
+            data = src.read_bytes()
+            if sha256_hex(data) != entry["sha256"]:
+                raise SyncError(f"{rel} changed on this device mid-sync; will retry")
+            self._request("PUT", "/v1/file", params, data)
+            return
+        upload, offset = secrets.token_hex(16), 0
+        with open(src, "rb") as f:
+            for piece in iter(lambda: f.read(CHUNK), b""):
+                self._request("PUT", "/v1/part", {"game": game, "path": rel, "upload": upload,
+                                                  "offset": offset}, piece)
+                offset += len(piece)
+        self._request("PUT", "/v1/file", dict(params, upload=upload, sha256=entry["sha256"]))
 
     def delete(self, game, rel, sha):
         self._request("DELETE", "/v1/file", {"game": game, "path": rel, "sha256": sha})
@@ -815,13 +1000,18 @@ class LocalPeer:
         return f
 
     def manifest(self, game):
-        return self._folder(game).scan()
+        f = self._folder(game)
+        return f.scan(), f.scope()
 
-    def get(self, game, rel):
-        return self._folder(game).read(rel)
+    def fetch(self, game, rel, entry, dest: Path) -> str:
+        shutil.copyfile(self._folder(game).resolve(rel), dest)
+        return file_sha256(dest)
 
-    def put(self, game, rel, data, mtime):
-        apply_put(self._folder(game), rel, data, mtime)
+    def send(self, game, rel, src: Path, entry):
+        f = self._folder(game)
+        tmp = f.temp_path()
+        shutil.copyfile(src, tmp)
+        apply_put(f, rel, tmp, entry["mtime"], entry["sha256"])
 
     def delete(self, game, rel, sha):
         apply_delete(self._folder(game), rel, sha)
@@ -1062,7 +1252,7 @@ def sync_all(cfg: Config, peers, dry_run=False) -> Result:
     return result
 
 
-def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool) -> dict:
+def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool, again=True) -> dict:
     """Two-way sync of one game with one peer.
 
     `base` maps each file to the sha256 both sides agreed on last time. It is what
@@ -1070,9 +1260,21 @@ def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool) -
     """
     game = folder.game
     local = folder.scan()
-    remote = peer.manifest(game)
+    remote, remote_scope = peer.manifest(game)
     new_base = {}
     note = "would " if dry_run else ""
+
+    # A folder synced only in part (OpenMW mods: just the mods in the mod list) only
+    # compares paths both sides sync. A mod that one side dropped from its list is then
+    # left alone on the other side instead of being taken as deleted.
+    local_scope = folder.scope()
+    if local_scope is not None or remote_scope is not None:
+        def inside(rel, scope):
+            return scope is None or any(rel == s or rel.startswith(s + "/") for s in scope)
+        both = lambda rel: inside(rel, local_scope) and inside(rel, remote_scope)  # noqa: E731
+        local = {k: v for k, v in local.items() if both(k)}
+        remote = {k: v for k, v in remote.items() if both(k)}
+        new_base = {k: v for k, v in base.items() if not both(k)}   # keep what we didn't look at
 
     for rel in sorted(set(local) | set(remote)):
         l, r = local.get(rel), remote.get(rel)
@@ -1106,19 +1308,20 @@ def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool) -
             if action == "pull":
                 log.info("%s: %sget %s from %s", game, note, rel, peer.label)
                 if not dry_run:
-                    data = peer.get(game, rel)
-                    if sha256_hex(data) != r["sha256"]:
-                        raise SyncError(f"{rel} changed on {peer.label} mid-sync; will retry")
-                    folder.write(rel, data, r["mtime"], l["sha256"] if l else None)
+                    tmp = folder.temp_path()
+                    try:
+                        if peer.fetch(game, rel, r, tmp) != r["sha256"]:
+                            raise SyncError(f"{rel} changed on {peer.label} mid-sync; will retry")
+                        folder.write(rel, tmp, r["mtime"], l["sha256"] if l else None)
+                    finally:
+                        if tmp.exists():
+                            tmp.unlink()
                     result.pulled += 1
                 new_base[rel] = r["sha256"]
             elif action == "push":
                 log.info("%s: %ssend %s to %s", game, note, rel, peer.label)
                 if not dry_run:
-                    data = folder.read(rel)
-                    if sha256_hex(data) != l["sha256"]:
-                        raise SyncError(f"{rel} changed on this device mid-sync; will retry")
-                    peer.put(game, rel, data, l["mtime"])
+                    peer.send(game, rel, folder.resolve(rel), l)
                     result.pushed += 1
                 new_base[rel] = l["sha256"]
             elif action == "delete_here":
@@ -1138,7 +1341,13 @@ def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool) -
                 result.busy = True  # try again shortly
             if rel in base:
                 new_base[rel] = base[rel]
-    return new_base if not dry_run else base
+    if dry_run:
+        return base
+    if again and local_scope is not None and new_base.get(openmw_mods.MODLIST_NAME) != base.get(
+            openmw_mods.MODLIST_NAME):
+        # The mod list just moved one way or the other: sync again so the mods it names go too.
+        return sync_game(folder, peer, new_base, result, dry_run, again=False)
+    return new_base
 
 
 # --------------------------------------------------------------------------- commands
@@ -1370,6 +1579,107 @@ def cmd_add_game(args, home):
     restart_hint()
 
 
+def openmw_mods_tick(cfg):
+    try:
+        did = openmw_mods.tick(cfg, cfg.device_name)
+    except (OSError, ValueError, KeyError) as e:
+        log.warning("OpenMW mods: %s", e)
+        return None
+    if did:
+        log.info("OpenMW mods: %s", did)
+    return did
+
+
+def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mods"):
+    """Sync OpenMW's mods folder and mod list. Returns a list of lines describing the result."""
+    cfg = Config(home)
+    if not GAME_NAME_RE.match(name):
+        raise SyncError("Game name may only use letters, digits, '.', '_' and '-'")
+    cfg_path = expand_path(cfg_file) if cfg_file else openmw_mods.default_cfg_path()
+    if not cfg_path.exists():
+        raise SyncError(f"Couldn't find OpenMW's settings at {cfg_path}. Start OpenMW once, or pass "
+                        f"--cfg with the path to your openmw.cfg.")
+    lines = openmw_mods.read_lines(cfg_path)
+    base_path = expand_path(base) if base else openmw_mods.guess_base(lines)
+    if mods:
+        root = expand_path(mods)
+    else:
+        root = openmw_mods.guess_mods_root(lines, base_path)
+        if root is None:
+            root = Path.home() / "Documents" / "Morrowind-Mods"
+    same = synced_as(cfg, root, except_name=name)
+    if same:
+        raise SyncError(f"{root} already syncs as '{same}'.")
+    root.mkdir(parents=True, exist_ok=True)
+
+    cfg.raw["openmw"] = {"game": name, "cfg": str(cfg_path), "base": str(base_path) if base_path else None}
+    cfg.raw.setdefault("games", {})[name] = str(root)
+    cfg.raw["no_backups"] = sorted(set(cfg.raw.get("no_backups", [])) | {name})
+    Config.write(home, cfg.raw)
+
+    cfg = Config(home)
+    mine = openmw_mods.portable(lines, root, base_path)
+    n_mods = sum(1 for e in mine["data"] if "mods" in e)
+    shared = openmw_mods.read_shared(root)
+    out = [f"OpenMW mods sync as '{name}' from {root}", f"Mod list: {cfg_path}"]
+    out.append(f"Base game Data Files: {base_path}" if base_path else
+               "Base game Data Files: not found. Run setup again with --base \"<Morrowind Data Files folder>\".")
+    if shared is None and n_mods:
+        openmw_mods.save_state(home, {"follow": True})
+        openmw_mods.tick(cfg, cfg.device_name)
+        out.append(f"This device's mod list ({n_mods} mod folders, {len(mine['content'])} plugins) "
+                   f"is now shared with your other devices.")
+    else:
+        openmw_mods.save_state(home, {"local": openmw_mods.list_hash(mine), "shared": None, "follow": False})
+        out.append("This device will take the mod list from your other devices; openmw.cfg is "
+                   "updated once their mods have arrived (the old one is kept as a .bak file).")
+    others = [e["path"] for e in mine["data"] if "path" in e]
+    if others:
+        out.append("Not synced (outside the mods folder): " + "; ".join(others))
+    return out
+
+
+def cmd_openmw_mods(args, home):
+    if args.action == "setup":
+        for line in setup_openmw_mods(home, args.mods, args.cfg, args.base, args.name):
+            print(line)
+        restart_hint()
+    elif args.action == "off":
+        cfg = Config(home)
+        name = (cfg.openmw or {}).get("game")
+        cfg.raw.pop("openmw", None)
+        if name:
+            cfg.raw.get("games", {}).pop(name, None)
+            cfg.raw["no_backups"] = [g for g in cfg.raw.get("no_backups", []) if g != name]
+        Config.write(home, cfg.raw)
+        print("Stopped syncing OpenMW mods (files and openmw.cfg are left as they are).")
+        restart_hint()
+    else:
+        cfg = Config(home)
+        if not cfg.openmw:
+            print("OpenMW mod sync is off. Turn it on with: openmw-mods setup")
+            return
+        s = openmw_mods.Settings(cfg)
+        shared = openmw_mods.read_shared(s.mods_root) if s.mods_root else None
+        print(f"Mods folder:  {s.mods_root}  (synced as '{s.game}')")
+        print(f"openmw.cfg:   {s.cfg_path}")
+        print(f"Base game:    {s.base or 'not set'}")
+        if shared:
+            port = shared["list"]
+            print(f"Shared list:  {sum(1 for e in port['data'] if 'mods' in e)} mod folders, "
+                  f"{len(port['content'])} plugins, from {clean_text(shared.get('from', '?'))}, "
+                  f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(shared.get('updated', 0)))}")
+            missing = openmw_mods.missing_mods(port, s.mods_root, {})
+            if missing:
+                print(f"Still arriving: {len(missing)} mod folder(s), e.g. {missing[0]}")
+            mine = openmw_mods.portable(openmw_mods.read_lines(s.cfg_path), s.mods_root, s.base) \
+                if s.cfg_path.exists() else None
+            print("openmw.cfg matches the shared list." if mine and openmw_mods.list_hash(mine) ==
+                  openmw_mods.list_hash(port) else "openmw.cfg differs from the shared list (sync will settle it).")
+        else:
+            print("Shared list:  none yet")
+
+
 def cmd_remove_game(args, home):
     cfg = Config(home)
     if cfg.raw.get("games", {}).pop(args.name, None) is None:
@@ -1485,7 +1795,11 @@ def cmd_sync(args, home):
     if not peers:
         print("No other devices or vault found. Run `serve` on them, or use --peer ADDRESS.")
         return 1
+    if not args.dry_run:
+        openmw_mods_tick(cfg)
     result = sync_all(cfg, list(peers.values()), args.dry_run)
+    if not args.dry_run:
+        openmw_mods_tick(cfg)
     if not result.reached:
         print("Couldn't reach any other device or vault.")
         return 1
@@ -1555,6 +1869,7 @@ def cmd_serve(args, home):
                         poll_backoff[k] = now + 60   # host is off; check again in a minute
                     p.timeout = 30
             synced = {k: v for k, v in synced.items() if k in peers}
+            openmw_mods_tick(cfg)
             fp = device.fingerprint()
             full = (fp != last_fp or now - last_full > FULL_SYNC_EVERY
                     or (retry_at is not None and now >= retry_at))
@@ -1592,7 +1907,7 @@ def install_script_copy(home: Path) -> Path:
     """Copy this script into ~/.savesync so autostart doesn't depend on a USB stick."""
     home.mkdir(parents=True, exist_ok=True)
     src_dir = Path(__file__).resolve().parent
-    for name in ("savesync.py", "gamefinder.py", "savesync_app.py", "icon.png", "glove.png",
+    for name in ("savesync.py", "gamefinder.py", "openmw_mods.py", "savesync_app.py", "icon.png", "glove.png",
                  "pad.png", "crt.png"):
         src, dest = src_dir / name, home / name
         if src.exists() and src.resolve() != dest.resolve():
@@ -1793,6 +2108,18 @@ def main(argv=None):
     p = sub.add_parser("remove-game", help="stop syncing a save folder")
     p.add_argument("name")
     p.set_defaults(fn=cmd_remove_game)
+
+    p = sub.add_parser("openmw-mods", help="sync OpenMW's mods and mod list between devices")
+    osub = p.add_subparsers(dest="action", required=True)
+    op = osub.add_parser("setup", help="start syncing OpenMW mods (on every device)")
+    op.add_argument("--mods", help="folder holding your mod folders (default: found from openmw.cfg, "
+                                   "or ~/Documents/Morrowind-Mods)")
+    op.add_argument("--cfg", help="your openmw.cfg (default: OpenMW's usual place)")
+    op.add_argument("--base", help="the base game's Data Files folder (default: found from openmw.cfg)")
+    op.add_argument("--name", default="openmw-mods", help="name to sync under (same on every device)")
+    osub.add_parser("status", help="show the mod list and what's still arriving")
+    osub.add_parser("off", help="stop syncing OpenMW mods")
+    p.set_defaults(fn=cmd_openmw_mods)
 
     p = sub.add_parser("add-peer", help="always sync with HOST[:PORT]")
     p.add_argument("host")
