@@ -479,7 +479,9 @@ class Folder:
         if wait:
             with self._scan_lock:
                 return self._scan()
-        if not self._scan_lock.acquire(blocking=False):
+        # A first scan in progress: answer at once with its progress. An ordinary re-scan
+        # (hashes cached) takes a second or two, so wait for that one.
+        if not self._scan_lock.acquire(timeout=0 if self.progress else 20):
             raise Scanning(*(self.progress or (0, 0)))
         try:
             items = list(self._walk())
@@ -1021,8 +1023,10 @@ class HttpPeer:
                 err, message = {}, data[:200].decode("utf-8", "replace")
             if resp.status == 503 and message == "scanning":
                 done, total = int(err.get("done", 0)), int(err.get("total", 0))
-                raise PeerBusy(f"{self.label} is still scanning {params.get('game', 'a folder')} for the first "
-                               f"time ({done:,} of {total:,} files); will try again later")
+                game = params.get("game", "a folder")
+                raise PeerBusy(f"{self.label} is still scanning {game} for the first time "
+                               f"({done:,} of {total:,} files); will try again later" if total else
+                               f"{self.label} is busy scanning {game}; will try again later")
             raise PeerRefused(resp.status, message)
         return resp, data
 
