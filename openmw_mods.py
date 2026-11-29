@@ -34,6 +34,8 @@ log = logging.getLogger("savesync")
 # --------------------------------------------------------------------------- openmw.cfg
 
 def default_cfg_path() -> Path:
+    if os.environ.get("SAVESYNC_OPENMW_CFG"):         # tests, or an unusual OpenMW install
+        return Path(os.environ["SAVESYNC_OPENMW_CFG"])
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Preferences" / "openmw" / "openmw.cfg"
     if os.name == "nt":
@@ -148,7 +150,8 @@ def local_lines(port, mods_root: Path, base):
 
 
 def rewrite_cfg(cfg_path: Path, new_lines):
-    """Replace the mod list lines in openmw.cfg, keeping everything else where it was."""
+    """Replace the mod list lines in openmw.cfg, keeping everything else where it was.
+    Returns the backup of the old file (or None if there was none)."""
     old = read_lines(cfg_path) if cfg_path.exists() else []
     by_key = {}
     for k, v in new_lines:
@@ -165,6 +168,7 @@ def rewrite_cfg(cfg_path: Path, new_lines):
     for key in MANAGED_KEYS:
         if key not in placed:
             out += by_key.get(key, [])
+    backup = None
     if cfg_path.exists():
         stamp = time.strftime("%Y%m%d-%H%M%S")
         backup = cfg_path.with_name(f"{cfg_path.name}.savesync-{stamp}.bak")
@@ -176,6 +180,7 @@ def rewrite_cfg(cfg_path: Path, new_lines):
     tmp = cfg_path.with_name(cfg_path.name + ".savesync-tmp")
     tmp.write_text("\n".join(out) + "\n", "utf-8", errors="surrogateescape")
     os.replace(tmp, cfg_path)
+    return backup
 
 
 # --------------------------------------------------------------------------- the shared list file
@@ -317,11 +322,12 @@ def tick(cfg, device_name: str, _last=[None]):
                         "\"<Morrowind Data Files folder>\"`", msg)
             _last[0] = msg
         return None
-    rewrite_cfg(s.cfg_path, new_lines)
+    backup = rewrite_cfg(s.cfg_path, new_lines)
     _last[0] = None
     remember(list_hash(portable(read_lines(s.cfg_path), s.mods_root, s.base)), sh)
     who = str(shared.get("from") or "another device")[:64]
-    return f"updated openmw.cfg with the mod list from {who} ({len(shared['list']['content'])} plugins)"
+    return (f"updated openmw.cfg with the mod list from {who} ({len(shared['list']['content'])} plugins)"
+            + (f"; the old one is kept as {backup.name}" if backup else ""))
 
 
 def guess_mods_root(lines, base):

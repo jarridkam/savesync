@@ -1277,7 +1277,6 @@ class App:
         self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
         self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
-        self.btn(row, "OpenMW mods…", self.openmw_mods).pack(side="left", padx=8)
         self.games = GloveList(self, inner, 3, (("game", "Game", 150), ("folder", "Save folder", 400),
                                                 ("files", "Saves", 60), ("changed", "Last changed", 130)))
 
@@ -1606,51 +1605,6 @@ class App:
                 lambda ok: (self.show_firewall(ok), self.log_line(
                     "Done: your other devices can reach this PC now." if ok else
                     "Windows didn't allow it (the prompt was cancelled?). Try again any time.")))
-
-    def openmw_mods(self):
-        """Turn on OpenMW mod sync, or show how it's doing."""
-        from tkinter import filedialog, messagebox
-        cfg = self.config()
-        if cfg.openmw:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                ss.cmd_openmw_mods(argparse.Namespace(action="status"), self.home)
-            messagebox.showinfo("savesync: OpenMW mods", out.getvalue().strip() +
-                                "\n\nTo stop, pick openmw-mods in the list and click Remove.", parent=self.root)
-            return
-        cfg_path = ss.openmw_mods.default_cfg_path()
-        if not cfg_path.exists():
-            return self.error(f"Couldn't find OpenMW's settings ({cfg_path}). Start OpenMW once on this "
-                              f"computer, then try again.")
-        lines = ss.openmw_mods.read_lines(cfg_path)
-        base = ss.openmw_mods.guess_base(lines)
-        root = ss.openmw_mods.guess_mods_root(lines, base)
-        if root:
-            text = (f"Sync your OpenMW mods and mod list with your other devices?\n\n"
-                    f"Mods folder: {root}\nMod list: {cfg_path}\n\n"
-                    f"Only the mods in your mod list are synced. When a device gets a new mod list, "
-                    f"its openmw.cfg is updated once the mods have arrived (the old one is kept as a "
-                    f".bak file). The first sync can take a while.\n\nChoose No to pick another mods folder.")
-        else:
-            root = Path.home() / "Documents" / "Morrowind-Mods"
-            text = (f"Get the OpenMW mods and mod list from your other devices?\n\n"
-                    f"They'll go in: {root}\nMod list: {cfg_path}\n\n"
-                    f"openmw.cfg is updated once the mods have arrived (the old one is kept as a .bak "
-                    f"file). The first sync can take a while.\n\nChoose No to pick another folder.")
-        answer = messagebox.askyesnocancel("savesync: OpenMW mods", text, parent=self.root)
-        if answer is None:
-            return
-        if answer is False:
-            picked = filedialog.askdirectory(parent=self.root, title="Folder for your OpenMW mods",
-                                             initialdir=str(root if root.exists() else Path.home()))
-            if not picked:
-                return
-            root = Path(picked)
-
-        def run():
-            return ss.setup_openmw_mods(self.home, mods=str(root))
-        self.bg(run, lambda lines: ([self.log_line(l) for l in lines], self.after_change()),
-                lambda e: self.error(str(e)))
 
     def open_game_folder(self):
         name = self.selected_game()

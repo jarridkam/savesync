@@ -222,9 +222,10 @@ start with an empty vault instead, the devices just fill it up again.)
 ## OpenMW mods
 
 OpenMW saves only load with the same mods in the same order, so savesync can keep the
-mods and the mod list the same on every device too. In the app click **OpenMW mods…**
-(or run `python3 savesync.py openmw-mods setup`) on each device, starting with the one
-whose mod setup you want to keep.
+mods and the mod list the same on every device too. There's nothing to set up: once
+OpenMW's saves are synced, savesync turns mod sync on by itself. If another device (or the
+vault) already shares a mod list, this device follows it; otherwise a device that has mods
+shares its own. To pick which device's mods win, start savesync on that one first.
 
 - **The mods** are synced like a game named `openmw-mods`: the folder holding your mod
   folders (found from your `openmw.cfg`, e.g. `Documents\Morrowind-Mods`). Only the mod
@@ -243,10 +244,15 @@ whose mod setup you want to keep.
 - **The base game isn't synced.** Each device needs its own Morrowind (Steam, GOG...).
   If savesync can't find its `Data Files`, run
   `openmw-mods setup --base "/path/to/Morrowind/Data Files"`.
-- The first sync copies all your mods, which can be several GB; it runs in the
+- **Mods you already have aren't downloaded again**, even if your folders are named
+  differently from the other device's: savesync looks for an identical file in the mod
+  folders your `openmw.cfg` used before and links or copies it locally.
+- The first sync of mods you don't have yet can be several GB; it runs in the
   background, and saves keep syncing first.
 
-Check on it with `python3 savesync.py openmw-mods status`; stop with `openmw-mods off`.
+Check on it with `python3 savesync.py openmw-mods status`. To stop, remove `openmw-mods`
+from the app's game list (or run `openmw-mods off`); it then stays off. `openmw-mods setup`
+turns it on by hand (`--mods FOLDER`, `--base FOLDER`).
 Large files (over 16 MB, such as `.bsa` archives) travel in pieces, which needs this
 savesync version on both devices.
 

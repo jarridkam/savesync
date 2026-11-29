@@ -70,7 +70,7 @@ SETTLE_SECONDS = 10        # leave files alone while a game may still be writing
 MAX_CLOCK_SKEW = 300       # reject signed messages older or newer than this
 MAX_BODY = 256 * 1024 * 1024
 CHUNK = 16 * 1024 * 1024   # files bigger than this travel in pieces (needs the "chunks" feature)
-FEATURES = ["chunks"]      # extras on top of VERSION; older devices just don't list them
+FEATURES = ["chunks", "copy"]   # extras on top of VERSION; older devices just don't list them
 MIN_CODE_LENGTH = 12       # pairing code characters (new codes have 16)
 KDF_ITERATIONS = 100_000   # PBKDF2 rounds turning the pairing code into keys
 AUTH_FAILS_PER_MINUTE = 10 # an address gets ignored for a minute after this many bad requests
@@ -395,6 +395,68 @@ class Folder:
             os.replace(tmp, path)
         except OSError as e:
             log.debug("couldn't save hash cache: %s", e)
+
+    def reuse_dirs(self):
+        """Folders outside this one that may hold copies of its files (an OpenMW device's
+        mod folders from before mod sync was set up)."""
+        if self.game != self.cfg.openmw_game:
+            return []
+        return [Path(d) for d in (self.cfg.openmw or {}).get("reuse") or [] if Path(d).is_dir()]
+
+    def find_copy(self, sha, size, local=None):
+        """A file on this device with exactly this content, to copy instead of downloading:
+        another file in this folder (a rename) or one in reuse_dirs(). None if there's none."""
+        for rel, e in (local or {}).items():
+            if e["sha256"] == sha:
+                return self.resolve(rel)
+        dirs = self.reuse_dirs()
+        if not dirs:
+            return None
+        if getattr(self, "_reuse_sizes", None) is None:
+            sizes = {}
+            for d in dirs:
+                for dirpath, dirnames, filenames in os.walk(d):
+                    for fn in filenames:
+                        p = os.path.join(dirpath, fn)
+                        try:
+                            sizes.setdefault(os.stat(p).st_size, []).append(p)
+                        except OSError:
+                            pass
+            self._reuse_sizes = sizes
+            self._reuse_hashes = {}
+        for p in self._reuse_sizes.get(size, []):
+            try:
+                st = os.stat(p)
+                key = (p, st.st_size, st.st_mtime_ns)
+                digest = self._reuse_hashes.get(key) or file_sha256(p)
+            except OSError:
+                continue
+            self._reuse_hashes[key] = digest
+            if digest == sha:
+                return Path(p)
+        return None
+
+    def local_copy(self, sha, size, local=None):
+        """A temp file (from temp_path) holding a copy of an identical file already on this
+        device, ready for write(); None if there's none. Mods are hard-linked (no extra space);
+        anything else is copied, since games may rewrite saves in place."""
+        src = self.find_copy(sha, size, local) if size else None
+        if src is None:
+            return None
+        tmp = self.temp_path()
+        try:
+            if self.game != self.cfg.openmw_game:
+                raise OSError("copy")
+            os.link(src, tmp)
+        except OSError:
+            try:
+                shutil.copyfile(src, tmp)
+            except OSError:
+                return None
+        if file_sha256(tmp) != sha:
+            tmp.unlink()
+            return None
+        return tmp
 
     def scope(self):
         """None = sync the whole folder. Otherwise a list of the only paths in it that sync
@@ -937,6 +999,21 @@ def dispatch(store, method, path, q, body, sender):
         except ValueError:
             raise SyncError("bad modification time")
         upload = q.get("upload")
+        if q.get("copy") == "1":
+            # "You may already have this file": use an identical local copy if there is one.
+            folder.resolve(rel)
+            try:
+                size = int(q.get("size", ""))
+            except ValueError:
+                raise SyncError("bad size")
+            tmp = folder.local_copy(q.get("sha256", ""), size)
+            if tmp is None:
+                return 200, {"result": "need"}, {}
+            result = apply_put(folder, rel, tmp, mtime, q.get("sha256", ""))
+            if result == "written":
+                log.info("%s: received %s/%s from %s (copied from a file already here)", where,
+                         folder.game, rel, sender)
+            return 200, {"result": result}, {}
         if upload is not None:
             folder.resolve(rel)
             if not UPLOAD_ID_RE.match(upload):
@@ -1082,6 +1159,11 @@ class HttpPeer:
     def send(self, game, rel, src: Path, entry):
         """Upload a local file whose manifest entry is `entry`."""
         params = {"game": game, "path": rel, "mtime": repr(entry["mtime"])}
+        if "copy" in getattr(self, "features", ()) and entry["size"] >= 4096:
+            reply = json.loads(self._request("PUT", "/v1/file", dict(params, copy="1", size=entry["size"],
+                                                                     sha256=entry["sha256"]))[1])
+            if reply.get("result") != "need":
+                return
         if not self._chunked(entry["size"]):
             data = src.read_bytes()
             if sha256_hex(data) != entry["sha256"]:
@@ -1323,6 +1405,7 @@ def collect_peers(cfg: Config, found, extra=()):
 class Result:
     def __init__(self):
         self.pulled = self.pushed = self.deleted_here = self.deleted_there = 0
+        self.reused = 0      # of the pulled files, how many were copied from this device
         self.busy = False
         self.reached = 0
 
@@ -1439,9 +1522,13 @@ def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool, a
             if action == "pull":
                 log.info("%s: %sget %s from %s", game, note, rel, peer.label)
                 if not dry_run:
-                    tmp = folder.temp_path()
+                    copy = folder.local_copy(r["sha256"], r.get("size"), local)
+                    tmp = copy or folder.temp_path()
                     try:
-                        if peer.fetch(game, rel, r, tmp) != r["sha256"]:
+                        if copy is not None:
+                            result.reused += 1
+                            log.info("%s: (%s was already on this device; copied it locally)", game, rel)
+                        if copy is None and peer.fetch(game, rel, r, tmp) != r["sha256"]:
                             raise SyncError(f"{rel} changed on {peer.label} mid-sync; will retry")
                         folder.write(rel, tmp, r["mtime"], l["sha256"] if l else None)
                     finally:
@@ -1721,8 +1808,11 @@ def openmw_mods_tick(cfg):
     return did
 
 
-def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mods"):
-    """Sync OpenMW's mods folder and mod list. Returns a list of lines describing the result."""
+def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mods", role="auto"):
+    """Sync OpenMW's mods folder and mod list. Returns a list of lines describing the result.
+
+    role: "lead" shares this device's mod list, "follow" takes the other devices' list,
+    "auto" leads only if this device has mods and no shared list is in the folder yet."""
     cfg = Config(home)
     if not GAME_NAME_RE.match(name):
         raise SyncError("Game name may only use letters, digits, '.', '_' and '-'")
@@ -1737,15 +1827,21 @@ def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mo
     else:
         root = openmw_mods.guess_mods_root(lines, base_path)
         if root is None:
-            root = Path.home() / "Documents" / "Morrowind-Mods"
+            root = Path.home() / "Games" / "OpenMW-Morrowind" / "mods"
     same = synced_as(cfg, root, except_name=name)
     if same:
         raise SyncError(f"{root} already syncs as '{same}'.")
     root.mkdir(parents=True, exist_ok=True)
 
-    cfg.raw["openmw"] = {"game": name, "cfg": str(cfg_path), "base": str(base_path) if base_path else None}
+    # The mod folders this device uses now: when another device's list names the same mods
+    # under other folder names, their files are copied from here instead of downloaded.
+    reuse = sorted({os.path.normpath(d) for d in openmw_mods.data_dirs(lines)
+                    if Path(d).is_absolute() and Path(d).is_dir() and not openmw_mods.is_base_game(Path(d))})
+    cfg.raw["openmw"] = {"game": name, "cfg": str(cfg_path), "base": str(base_path) if base_path else None,
+                         "reuse": reuse}
     cfg.raw.setdefault("games", {})[name] = str(root)
     cfg.raw["no_backups"] = sorted(set(cfg.raw.get("no_backups", [])) | {name})
+    cfg.raw.pop("openmw_off", None)
     Config.write(home, cfg.raw)
 
     cfg = Config(home)
@@ -1755,7 +1851,10 @@ def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mo
     out = [f"OpenMW mods sync as '{name}' from {root}", f"Mod list: {cfg_path}"]
     out.append(f"Base game Data Files: {base_path}" if base_path else
                "Base game Data Files: not found. Run setup again with --base \"<Morrowind Data Files folder>\".")
-    if shared is None and n_mods:
+    lead = role == "lead" or (role == "auto" and shared is None and n_mods)
+    if lead and not n_mods:
+        raise SyncError(f"This device has no mods in {root} to share.")
+    if lead:
         openmw_mods.save_state(home, {"follow": True})
         openmw_mods.tick(cfg, cfg.device_name)
         out.append(f"This device's mod list ({n_mods} mod folders, {len(mine['content'])} plugins) "
@@ -1777,6 +1876,71 @@ def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mo
                    f"can take a few minutes; mods start syncing when it's done (progress shows in the log "
                    f"and the app's Activity panel).")
     return out
+
+
+def openmw_saves_dirs():
+    """Where OpenMW keeps saves on this OS (its user data folder + /saves)."""
+    home = Path.home()
+    if sys.platform == "darwin":
+        return [home / "Library" / "Application Support" / "openmw" / "saves"]
+    if os.name == "nt":
+        return [home / "Documents" / "My Games" / "OpenMW" / "saves"]
+    return [Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "openmw" / "saves"]
+
+
+def syncs_openmw(cfg) -> bool:
+    """Is one of the synced games OpenMW (by name, or by being OpenMW's saves folder)?"""
+    saves = {os.path.normcase(os.path.normpath(str(p))) for p in openmw_saves_dirs()}
+    for name, folder in cfg.games.items():
+        if name == cfg.openmw_game:
+            continue
+        if "openmw" in name.lower() or os.path.normcase(os.path.normpath(str(folder.root))) in saves:
+            return True
+    return False
+
+
+_AUTO_OPENMW = {"next": 0.0}
+
+
+def auto_openmw_mods(cfg, peers) -> bool:
+    """Turn on OpenMW mod sync by itself once OpenMW's saves are synced: follow the mod list
+    if another device (or the vault) already shares one, otherwise share this device's mods.
+    Returns True if it changed the settings (the caller reloads cfg)."""
+    if cfg.openmw or cfg.raw.get("openmw_off") or time.time() < _AUTO_OPENMW["next"]:
+        return False
+    _AUTO_OPENMW["next"] = time.time() + 60
+    if not syncs_openmw(cfg) or not openmw_mods.default_cfg_path().exists():
+        return False
+    sharing = False
+    for p in peers.values():
+        old_timeout = getattr(p, "timeout", None)
+        try:
+            if old_timeout is not None:
+                p.timeout = 5
+            info = p.info()
+        except (PeerUnreachable, SyncError, OSError, ValueError):
+            continue
+        finally:
+            if old_timeout is not None:
+                p.timeout = old_timeout
+        if "openmw-mods" in (info.get("games") or []):
+            sharing = True
+            break
+    if not sharing and cfg.vault and cfg.vault.available() and "openmw-mods" in cfg.vault.games():
+        sharing = True
+    lines = openmw_mods.read_lines(openmw_mods.default_cfg_path())
+    base = openmw_mods.guess_base(lines)
+    has_mods = openmw_mods.guess_mods_root(lines, base) is not None
+    if not sharing and not has_mods:
+        return False      # nothing to share and nobody to follow yet; look again in a minute
+    try:
+        out = setup_openmw_mods(cfg.home, role="follow" if sharing else "lead")
+    except SyncError as e:
+        log.warning("OpenMW mods: couldn't turn on mod sync by itself: %s", e)
+        return False
+    log.info("OpenMW mods: turned on by itself (%s). %s", "following your other devices' mod list"
+             if sharing else "sharing this device's mod list", " ".join(out[:1]))
+    return True
 
 
 def folder_size(root: Path):
@@ -1804,6 +1968,7 @@ def cmd_openmw_mods(args, home):
         cfg = Config(home)
         name = (cfg.openmw or {}).get("game")
         cfg.raw.pop("openmw", None)
+        cfg.raw["openmw_off"] = True        # don't turn it back on by itself
         if name:
             cfg.raw.get("games", {}).pop(name, None)
             cfg.raw["no_backups"] = [g for g in cfg.raw.get("no_backups", []) if g != name]
@@ -2025,6 +2190,9 @@ def cmd_serve(args, home):
                         poll_backoff[k] = now + 60   # host is off; check again in a minute
                     p.timeout = 30
             synced = {k: v for k, v in synced.items() if k in peers}
+            if auto_openmw_mods(cfg, peers):
+                cfg.__init__(home)   # reload in place: the server and stores share this object
+                last_fp = None
             openmw_mods_tick(cfg)
             fp = device.fingerprint()
             full = (fp != last_fp or now - last_full > FULL_SYNC_EVERY
