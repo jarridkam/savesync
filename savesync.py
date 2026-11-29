@@ -2255,12 +2255,20 @@ def install_script_copy(home: Path) -> Path:
     """Copy this script into ~/.savesync so autostart doesn't depend on a USB stick."""
     home.mkdir(parents=True, exist_ok=True)
     src_dir = Path(__file__).resolve().parent
-    for name in ("savesync.py", "gamefinder.py", "openmw_mods.py", "savesync_app.py", "icon.png", "glove.png",
+    for name in ("savesync.py", "gamefinder.py", "openmw_mods.py", "runs.py", "savesync_app.py", "icon.png", "glove.png",
                  "pad.png", "crt.png"):
         src, dest = src_dir / name, home / name
         if src.exists() and src.resolve() != dest.resolve():
             shutil.copy2(src, dest)
-    return home / "savesync.py"
+    script = home / "savesync.py"
+    # The background copy must start on its own: a module missing from the list above
+    # would otherwise only show up as a silent crash at login.
+    check = subprocess.run([sys.executable, str(script), "--help"], cwd=str(home), capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL)
+    if check.returncode != 0:
+        last = (check.stderr.strip().splitlines() or ["(no output)"])[-1]
+        raise SyncError(f"The copy of savesync in {home} doesn't start: {last}")
+    return script
 
 
 def cmd_install_autostart(args, home):
