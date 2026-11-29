@@ -84,8 +84,8 @@ def _sd_triangle(p, a, b, c):
     return -math.sqrt(dist2) * (1.0 if inside > 0 else -1.0)
 
 
-def render_icon(n: int, margin: float) -> bytes:
-    """RGBA pixels of the icon at n x n, as PNG bytes."""
+def render_drawn_icon(n: int, margin: float) -> bytes:
+    """Fallback when icon.png is missing: a drawn icon at n x n, as PNG bytes."""
     s = 1 - 2 * margin
     half, radius = s / 2, 0.2245 * s
     ring_r, ring_t, arrow_w = 0.25 * s, 0.085 * s, 0.11 * s
@@ -140,6 +140,132 @@ def png_bytes(w, h, rows) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+# --- the real icon: icon.png (any size, 8-bit RGB or RGBA) scaled down without PIL
+
+def icon_source():
+    for p in (HERE / "icon.png", ss.savesync_home() / "icon.png"):
+        if p.exists():
+            return p
+    return None
+
+
+def load_png(path):
+    """Decode an 8-bit, non-interlaced RGB/RGBA PNG. Returns (w, h, rows of RGBA bytes)."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, idat, w = 8, [], None
+    while pos < len(data):
+        n, = struct.unpack(">I", data[pos:pos + 4])
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            if depth != 8 or ctype not in (2, 6) or interlace:
+                raise ValueError("icon.png must be an 8-bit RGB or RGBA PNG without interlacing")
+        elif kind == b"IDAT":
+            idat.append(body)
+        pos += 12 + n
+    bpp = 4 if ctype == 6 else 3
+    raw = zlib.decompress(b"".join(idat))
+    stride = w * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        off = y * (stride + 1)
+        f, line = raw[off], bytearray(raw[off + 1:off + 1 + stride])
+        if f == 1:
+            for i in range(bpp, stride):
+                line[i] = (line[i] + line[i - bpp]) & 255
+        elif f == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif f == 3:
+            for i in range(stride):
+                line[i] = (line[i] + ((line[i - bpp] if i >= bpp else 0) + prev[i]) // 2) & 255
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        if bpp == 3:
+            rgba = bytearray(w * 4)
+            rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = line[0::3], line[1::3], line[2::3], b"\xff" * w
+            line = rgba
+        rows.append(bytes(line))
+    return w, h, rows
+
+
+def scale_rgba(w, h, rows, n):
+    """Box-filter an RGBA image (rows of bytes) down to n x n."""
+    xs = [(ox * w) // n for ox in range(n + 1)]
+    ys = [(oy * h) // n for oy in range(n + 1)]
+    # horizontal pass
+    hrows = []
+    for row in rows:
+        out = []
+        for ox in range(n):
+            x0, x1 = xs[ox], max(xs[ox + 1], xs[ox] + 1)
+            cnt = x1 - x0
+            seg = row[x0 * 4:x1 * 4]
+            out += [sum(seg[0::4]) // cnt, sum(seg[1::4]) // cnt, sum(seg[2::4]) // cnt, sum(seg[3::4]) // cnt]
+        hrows.append(out)
+    # vertical pass
+    result = []
+    for oy in range(n):
+        y0, y1 = ys[oy], max(ys[oy + 1], ys[oy] + 1)
+        cnt = y1 - y0
+        block = hrows[y0:y1]
+        result.append(bytes(v // cnt for v in map(sum, zip(*block))) if cnt > 1 else bytes(block[0]))
+    return result
+
+
+_BASE = {}
+
+
+def icon_base(size=512):
+    """The source icon scaled to `size` once; smaller sizes are made from this."""
+    if size not in _BASE:
+        src = icon_source()
+        w, h, rows = load_png(src)
+        _BASE[size] = scale_rgba(w, h, rows, size)
+    return _BASE[size]
+
+
+def render_icon(n: int, margin: float = 0.0, radius: float = 0.2245) -> bytes:
+    """The app icon at n x n as PNG bytes: icon.png scaled, with rounded corners and a margin.
+
+    `margin` is the transparent border as a fraction of n (macOS icons want ~0.1);
+    `radius` is the corner radius as a fraction of the visible square.
+    """
+    if icon_source() is None:
+        return render_drawn_icon(n, margin)
+    inner = max(1, round(n * (1 - 2 * margin)))
+    base = icon_base(512 if inner > 256 else 256)
+    img = scale_rgba(len(base), len(base), base, inner) if inner != len(base) else base
+    off = (n - inner) // 2
+    half, r = 0.5, radius
+    rows = []
+    for y in range(n):
+        row = bytearray(n * 4)
+        sy = y - off
+        if 0 <= sy < inner:
+            src = img[sy]
+            py = 0.5 - (sy + 0.5) / inner
+            for x in range(n):
+                sx = x - off
+                if 0 <= sx < inner:
+                    px = (sx + 0.5) / inner - 0.5
+                    a = _cov(_sd_round_box(px, py, half, r), inner)
+                    if a > 0:
+                        i, j = x * 4, sx * 4
+                        row[i:i + 3] = src[j:j + 3]
+                        row[i + 3] = int(src[j + 3] * a)
+        rows.append(bytes(row))
+    return png_bytes(n, n, rows)
+
+
 def icns_bytes() -> bytes:
     # macOS icons leave a margin around the rounded square
     entries = [(b"icp4", 16), (b"icp5", 32), (b"ic07", 128), (b"ic08", 256), (b"ic09", 512)]
@@ -150,7 +276,7 @@ def icns_bytes() -> bytes:
 
 def ico_bytes() -> bytes:
     sizes = [16, 24, 32, 48, 256]
-    pngs = [render_icon(n, 0.03) for n in sizes]
+    pngs = [render_icon(n, 0.0, 0.12) for n in sizes]
     header = struct.pack("<HHH", 0, 1, len(sizes))
     offset = 6 + 16 * len(sizes)
     dirs = b""
@@ -184,7 +310,10 @@ def linux_desktop_path() -> Path:
 def install_shortcut(home: Path):
     """Create the app icon. Returns the paths created."""
     script = ss.install_script_copy(home).with_name("savesync_app.py")
-    (home / "savesync-icon.png").write_bytes(render_icon(256, 0.06))   # for the window itself
+    src = icon_source()
+    if src and src != home / "icon.png":
+        shutil.copy2(src, home / "icon.png")
+    (home / "savesync-icon.png").write_bytes(render_icon(256, 0.0, 0.2))   # for the window itself
     created = []
     if IS_MAC:
         app = mac_app_path()
@@ -271,13 +400,17 @@ def uninstall_shortcut():
 # same on Mac, Windows and Linux, and so it can actually have some colour:
 # native macOS buttons, for instance, can't be tinted at all.
 
+# Dark theme in the icon's colours: cyan, mint, coral and cream on near-black.
 PAL = {
-    "page": "#F6F3EE", "card": "#FFFFFF", "border": "#E7E2DA", "text": "#1F2933", "muted": "#6B7280",
-    "blue": "#3B82F6", "blue_dark": "#2563EB", "indigo": "#4F46E5", "sky": "#38BDF8",
-    "green": "#16A34A", "amber": "#D97706", "red": "#DC2626", "purple": "#7C3AED",
-    "soft": "#EDE9E2", "soft_dark": "#E1DCD3", "select": "#DBEAFE",
-    "log_bg": "#1E293B", "log_fg": "#E2E8F0", "log_dim": "#94A3B8",
+    "page": "#121416", "card": "#1B1F23", "border": "#2B3137", "text": "#F4ECD3", "muted": "#9AA4AE",
+    "ink": "#121212", "cyan": "#2EE6E0", "cyan_dark": "#1FC9C3", "mint": "#7EE8A2", "coral": "#F2785A",
+    "coral_dark": "#E0603F", "cream": "#F4ECD3",
+    "soft": "#2A3036", "soft_dark": "#363D44", "select": "#1F3F42",
+    "head_a": "#22E3DC", "head_b": "#7EE8A2",
+    "log_bg": "#0B0D0F", "log_fg": "#F4ECD3", "log_dim": "#7F8A94",
 }
+PAL.update(blue=PAL["cyan"], blue_dark=PAL["cyan_dark"], indigo=PAL["head_a"], sky=PAL["head_a"],
+           green=PAL["mint"], amber=PAL["coral"], red=PAL["coral"], purple=PAL["cream"])
 
 
 def round_rect(canvas, x1, y1, x2, y2, r, **kw):
@@ -294,12 +427,12 @@ def blend(a, b, t):
 class Button:
     """A rounded, coloured button drawn on a canvas (Tk's own buttons can't be coloured on macOS)."""
 
-    KINDS = {
-        "primary": (PAL["blue"], PAL["blue_dark"], "#FFFFFF"),
-        "secondary": (PAL["soft"], PAL["soft_dark"], PAL["text"]),
-        "danger": ("#FEE2E2", "#FECACA", PAL["red"]),
-        "ghost": (PAL["card"], PAL["soft"], PAL["blue_dark"]),
-        "header": ("#FFFFFF", "#E0E7FF", PAL["indigo"]),
+    KINDS = {   # fill, hover fill, text
+        "primary": (PAL["cyan"], PAL["cyan_dark"], PAL["ink"]),
+        "secondary": (PAL["soft"], PAL["soft_dark"], PAL["cream"]),
+        "danger": (PAL["coral"], PAL["coral_dark"], PAL["ink"]),
+        "ghost": (PAL["card"], PAL["soft"], PAL["cyan"]),
+        "header": (PAL["ink"], "#2C2C2C", PAL["cream"]),
     }
 
     def __init__(self, parent, text, command, kind="secondary", font=None, bg=None, small=False):
@@ -396,15 +529,15 @@ class App:
         style.theme_use("clam")
         style.configure("Treeview", background=PAL["card"], fieldbackground=PAL["card"],
                         foreground=PAL["text"], rowheight=26, borderwidth=0, relief="flat")
-        style.configure("Treeview.Heading", background="#F3F0EA", foreground=PAL["muted"],
+        style.configure("Treeview.Heading", background="#22272C", foreground=PAL["muted"],
                         relief="flat", font=self.f_small, padding=(6, 4))
         style.map("Treeview", background=[("selected", PAL["select"])], foreground=[("selected", PAL["text"])])
-        style.map("Treeview.Heading", background=[("active", "#F3F0EA")])
+        style.map("Treeview.Heading", background=[("active", "#22272C")])
         style.configure("Vertical.TScrollbar", background=PAL["soft"], troughcolor=PAL["card"],
                         bordercolor=PAL["card"], arrowcolor=PAL["muted"], lightcolor=PAL["soft"],
                         darkcolor=PAL["soft"])
-        style.configure("TEntry", fieldbackground="#FFFFFF", bordercolor=PAL["border"],
-                        lightcolor=PAL["border"], darkcolor=PAL["border"], padding=6)
+        style.configure("TEntry", fieldbackground="#0F1113", foreground=PAL["text"], insertcolor=PAL["text"],
+                        bordercolor=PAL["border"], lightcolor=PAL["border"], darkcolor=PAL["border"], padding=6)
 
         ss.log.setLevel(logging.INFO)
         ss.log.addHandler(QueueLogHandler(self.q))
@@ -482,7 +615,7 @@ class App:
             c.delete("bg")
             w = c.winfo_width() or 900
             for x in range(0, w, 4):
-                c.create_rectangle(x, 0, x + 4, 104, fill=blend(PAL["sky"], PAL["indigo"], x / w),
+                c.create_rectangle(x, 0, x + 4, 104, fill=blend(PAL["head_a"], PAL["head_b"], x / w),
                                    outline="", tags="bg")
             c.tag_lower("bg")
         c.bind("<Configure>", paint)
@@ -492,8 +625,8 @@ class App:
             self._icon_small = self._icon.subsample(max(1, self._icon.width() // 56))
             c.create_image(x, 52, image=self._icon_small, anchor="w")
             x += 72
-        c.create_text(x, 40, text=title, fill="#FFFFFF", font=self.f_title, anchor="w")
-        status = c.create_text(x, 70, text=subtitle, fill="#E0E7FF", font=self.f_bold, anchor="w")
+        c.create_text(x, 40, text=title, fill=PAL["ink"], font=self.f_title, anchor="w")
+        status = c.create_text(x, 70, text=subtitle, fill="#1F3A33", font=self.f_bold, anchor="w")
         return c, status
 
     def card(self, parent, title, accent, expand=False):
@@ -519,7 +652,7 @@ class App:
             tree.heading(key, text=title, anchor="w")
             tree.column(key, width=width, minwidth=50, anchor="w", stretch=key in ("folder", "games", "note"))
         tree.tag_configure("muted", foreground=PAL["muted"])
-        tree.tag_configure("bad", foreground=PAL["red"])
+        tree.tag_configure("bad", foreground=PAL["coral"])
         tree.pack(side="left", fill="x", expand=True)
         sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         sb.pack(side="right", fill="y")
@@ -575,7 +708,7 @@ class App:
         tk = self.tk
         cfg = self.config()
         self.head, self.status_item = self.header(self.body, cfg.device_name, "Checking…")
-        self.head_btn = Button(self.head, "…", self.toggle_running, "header", self.f_bold, bg=PAL["indigo"])
+        self.head_btn = Button(self.head, "…", self.toggle_running, "header", self.f_bold, bg=PAL["head_a"])
         self.head_btn_item = self.head.create_window(0, 52, window=self.head_btn.canvas, anchor="e")
         self.head.bind("<Configure>", lambda e: self.head.coords(self.head_btn_item, e.width - 24, 52), add="+")
 
@@ -586,13 +719,13 @@ class App:
         bar = tk.Frame(page, bg=PAL["page"])
         bar.pack(side="bottom", fill="x", pady=(2, 0))
         tk.Label(bar, text="Pairing code", bg=PAL["page"], fg=PAL["muted"]).pack(side="left")
-        tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["indigo"], font=self.f_code).pack(side="left", padx=(8, 6))
+        tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["cyan"], font=self.f_code).pack(side="left", padx=(8, 6))
         Button(bar, "Copy", self.copy_code, "secondary", small=True).pack(side="left")
         Button(bar, "Open log file", self.open_log, "ghost").pack(side="right")
         Button(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
         # Games
-        inner, row = self.card(page, "\U0001F3AE  Games being synced", PAL["green"])
+        inner, row = self.card(page, "\U0001F3AE  Games being synced", PAL["mint"])
         Button(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
         Button(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
         Button(row, "Remove", self.remove_game, "danger").pack(side="left")
@@ -600,11 +733,11 @@ class App:
                                         ("files", "Saves", 60), ("changed", "Last changed", 130)), 3)
 
         # Vault
-        inner, self.vault_buttons = self.card(page, "\U0001F5C4  Save Vault", PAL["amber"])
+        inner, self.vault_buttons = self.card(page, "\U0001F5C4  Save Vault", PAL["coral"])
         self.vault_text = self.note(inner, "", PAL["text"])
 
         # Devices
-        inner, row = self.card(page, "\U0001F4E1  Other devices", PAL["blue"])
+        inner, row = self.card(page, "\U0001F4E1  Other devices", PAL["cyan"])
         Button(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
         Button(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
         self.devices_note = tk.Label(row, text="", bg=PAL["card"], fg=PAL["muted"], font=self.f_small)
@@ -613,14 +746,14 @@ class App:
                                           ("addr", "Address", 180), ("games", "Games", 330)), 2)
 
         # Activity: the sync log, live.
-        inner, _ = self.card(page, "\U0001F4DD  Activity", PAL["purple"], expand=True)
+        inner, _ = self.card(page, "\U0001F4DD  Activity", PAL["cream"], expand=True)
         box = tk.Frame(inner, bg=PAL["log_bg"])
         box.pack(fill="both", expand=True, pady=(8, 0))
         self.activity = tk.Text(box, height=4, wrap="word", borderwidth=0, highlightthickness=0,
                                 padx=10, pady=8, font=self.f_mono, bg=PAL["log_bg"], fg=PAL["log_fg"],
-                                insertbackground=PAL["log_fg"], selectbackground="#334155")
-        for tag, color in (("dim", PAL["log_dim"]), ("time", PAL["log_dim"]), ("in", "#4ADE80"),
-                           ("out", "#7DD3FC"), ("del", "#FBBF24"), ("bad", "#F87171")):
+                                insertbackground=PAL["log_fg"], selectbackground=PAL["select"])
+        for tag, color in (("dim", PAL["log_dim"]), ("time", PAL["log_dim"]), ("in", PAL["mint"]),
+                           ("out", PAL["cyan"]), ("del", PAL["coral"]), ("bad", "#FF7A6B")):
             self.activity.tag_configure(tag, foreground=color)
         sb = self.ttk.Scrollbar(box, orient="vertical", command=self.activity.yview)
         self.activity.configure(yscrollcommand=sb.set)
@@ -745,10 +878,10 @@ class App:
                 return
             self.running = running
             if running:
-                self.head.itemconfigure(self.status_item, text="●  Syncing in the background", fill="#BBF7D0")
+                self.head.itemconfigure(self.status_item, text="●  Syncing in the background", fill="#0B4A33")
                 self.head_btn.set_text("Turn off")
             else:
-                self.head.itemconfigure(self.status_item, text="○  Not running — click Turn on", fill="#FECACA")
+                self.head.itemconfigure(self.status_item, text="○  Not running — click Turn on", fill="#8A1E0C")
                 self.head_btn.set_text("Turn on")
         self.bg(check, show, lambda e: None)
 
@@ -837,7 +970,7 @@ class App:
             self.bg(lambda: self.cli(ss.cmd_uninstall_autostart), lambda _: self.refresh_status())
         else:
             self.bg(lambda: self.cli(ss.cmd_install_autostart), lambda _: self.refresh_status())
-        self.head.itemconfigure(self.status_item, text="Working…", fill="#E0E7FF")
+        self.head.itemconfigure(self.status_item, text="Working…", fill="#1F3A33")
 
     def add_game(self):
         AddGameDialog(self)
@@ -976,11 +1109,11 @@ class AddDeviceDialog(Dialog):
         for n, text in steps:
             r = tk.Frame(inner, bg=PAL["card"])
             r.pack(fill="x", pady=3)
-            tk.Label(r, text=n, bg=PAL["card"], fg=PAL["blue_dark"], font=app.f_bold, width=3, anchor="nw").pack(side="left")
+            tk.Label(r, text=n, bg=PAL["card"], fg=PAL["cyan"], font=app.f_bold, width=3, anchor="nw").pack(side="left")
             tk.Label(r, text=text, bg=PAL["card"], fg=PAL["text"], justify="left", anchor="w", wraplength=700).pack(side="left", fill="x")
         r = tk.Frame(inner, bg=PAL["card"])
         r.pack(fill="x", pady=(6, 2), padx=(30, 0))
-        tk.Label(r, text=code, bg="#EEF2FF", fg=PAL["indigo"], font=app.f_code, padx=12, pady=6).pack(side="left")
+        tk.Label(r, text=code, bg=PAL["select"], fg=PAL["cyan"], font=app.f_code, padx=12, pady=6).pack(side="left")
         Button(r, "Copy code", app.copy_code, "primary", app.f_bold).pack(side="left", padx=10)
         self.label(inner, "4.  Search for the same games there and keep the same names. Within a minute it "
                           "shows up in this window under Other devices.", pady=(10, 2))
