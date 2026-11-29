@@ -340,6 +340,68 @@ def glove_images():
     return selector, pointer, hotspot
 
 
+# --- pixel-art card icons: a 90s console pad and a CRT monitor, drawn as text
+
+SPRITE_COLORS = {
+    "o": (0x3C, 0x3C, 0x4C), "g": (0xC4, 0xC6, 0xD2), "G": (0x8E, 0x90, 0xA2), "k": (0x24, 0x24, 0x30),
+    "t": (0x40, 0xC8, 0x80), "r": (0xF0, 0x50, 0x50), "b": (0x58, 0x88, 0xF8), "p": (0xF0, 0x70, 0xC8),
+    "e": (0xDC, 0xD2, 0xB4), "E": (0xA8, 0x9E, 0x80), "s": (0x10, 0x18, 0x34), "S": (0x30, 0x54, 0xC8),
+    "L": (0x58, 0x84, 0xF0), "w": (0xD8, 0xE8, 0xFF), "n": (0x60, 0xF0, 0x60),
+}
+
+# PlayStation-style pad: grey body, d-pad left, four coloured buttons right, two grips.
+SPRITE_PAD = [
+    "....oooooo..........oooooo....",
+    "...oggggggo........oggggggo...",
+    "..ogggggggoooooooooogggggggo..",
+    ".oggggggggggggggggggggggggggo.",
+    ".ogggkkggggggggggggggttgggggo.",
+    ".ogggkkgggggGGgGGggggttgggggo.",
+    ".ogkkkkkkggggggggggppggggrrgo.",
+    ".ogkkkkkkggggggggggppggggrrgo.",
+    ".ogggkkggggggggggggggbbgggggo.",
+    ".ogggkkggggggggggggggbbgggggo.",
+    ".oggggggggggooooooggggggggggo.",
+    ".ogggggggggo......ogggggggggo.",
+    ".ogggggggggo......ogggggggggo.",
+    "..oggggggggo......oggggggggo..",
+    "...ooooooo..........ooooooo...",
+]
+
+# Beige CRT monitor with scanlines, a power light and a stand.
+SPRITE_CRT = [
+    "..oooooooooooooooooo..",
+    ".oeeeeeeeeeeeeeeeeeeo.",
+    ".oeooooooooooooooooeo.",
+    ".oeoSSwSSSSSSSSSSSoeo.",
+    ".oeoSwLLLLLLLLLLLSoeo.",
+    ".oeoSSSSSSSSSSSSSSoeo.",
+    ".oeoSLLLLLLLLLLLLSoeo.",
+    ".oeoSSSSSSSSSSSSSSoeo.",
+    ".oeoSLLLLLLLLLLLLSoeo.",
+    ".oeossssssssssssssoeo.",
+    ".oeooooooooooooooooeo.",
+    ".oeeeeeeeeeeeeeeeneeo.",
+    ".oEEEEEEEEEEEEEEEEEEo.",
+    "..oooooooooooooooooo..",
+    ".......oEEEEEEEo......",
+    ".....oooooooooooo.....",
+]
+
+
+def sprite_png(sprite, scale=2) -> bytes:
+    """A PNG of a text sprite; '.' is transparent, other letters index SPRITE_COLORS."""
+    w = max(len(r) for r in sprite)
+    rows = []
+    for line in sprite:
+        row = bytearray()
+        for ch in line.ljust(w, "."):
+            row += bytes(SPRITE_COLORS[ch]) + b"\xff" if ch != "." else b"\0\0\0\0"
+        rows.append(bytes(row))
+    rows = scale_up(rows, scale)
+    return png_bytes(w * scale, len(rows), rows)
+
+
 def cur_bytes(rows, hotspot=(0, 0)) -> bytes:
     """A Windows .cur file (32-bit BGRA, one image) from RGBA rows."""
     h, w = len(rows), len(rows[0]) // 4
@@ -739,6 +801,7 @@ class App:
             except (OSError, ValueError):
                 pass
         self.glove = None
+        self._sprites = {}
         if selector.exists():
             try:
                 self.glove = tk.PhotoImage(file=str(selector))
@@ -880,13 +943,14 @@ class App:
         content.pack_target = outer
         return content
 
-    def card(self, parent, title, accent=None, expand=False):
+    def card(self, parent, title, accent=None, expand=False, icon=None):
         """A menu window: double border, gradient inside. Returns (content frame, button row)."""
         tk = self.tk
         content = self.bordered(parent)
         content.pack_target.pack(fill="both" if expand else "x", expand=expand, pady=(0, 10))
         content.configure(padx=12, pady=8)
-        tk.Label(content, text=title, bg=PAL["win_mid"], fg=PAL["text"], font=self.f_h2, anchor="w").pack(fill="x")
+        tk.Label(content, text=title, image=icon, compound="left" if icon else "none", padx=0,
+                 bg=PAL["win_mid"], fg=PAL["text"], font=self.f_h2, anchor="w").pack(fill="x")
         row = tk.Frame(content, bg=PAL["win_mid"])
         row.pack(side="bottom", fill="x", pady=(8, 0))   # packed first, so it's never pushed off
         self.windows.append(content)
@@ -913,6 +977,13 @@ class App:
                         pass
                     if cls == "Frame":
                         stack.extend(w.winfo_children())
+
+    def sprite(self, rows, scale=2):
+        """A pixel-art icon as a PhotoImage (kept alive on the app, as Tk needs)."""
+        key = (id(rows), scale)
+        if key not in self._sprites:
+            self._sprites[key] = self.tk.PhotoImage(data=base64.b64encode(sprite_png(rows, scale)))
+        return self._sprites[key]
 
     def btn(self, parent, text, cmd, kind="secondary", font=None, small=False):
         return Button(parent, text, cmd, kind, font, small=small, glove=self.glove)
@@ -984,7 +1055,7 @@ class App:
         self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
         # Games
-        inner, row = self.card(page, "\U0001F3AE  Games being synced")
+        inner, row = self.card(page, "  Games being synced", icon=self.sprite(SPRITE_PAD))
         self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
         self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
@@ -996,7 +1067,7 @@ class App:
         self.vault_text = self.note(inner, "", PAL["text"])
 
         # Devices
-        inner, row = self.card(page, "\U0001F4E1  Other devices")
+        inner, row = self.card(page, "  Other devices", icon=self.sprite(SPRITE_CRT))
         self.btn(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
         self.devices_note = tk.Label(row, text="", bg=PAL["win_mid"], fg=PAL["muted"], font=self.f_small)
