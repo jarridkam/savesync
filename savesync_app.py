@@ -12,6 +12,7 @@ import argparse
 import base64
 import contextlib
 import io
+import json
 import logging
 import math
 import os
@@ -23,6 +24,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from pathlib import Path
 
@@ -435,6 +437,140 @@ def write_glove_files(home: Path):
     (home / "glove-pointer.cur").write_bytes(cur_bytes(big, (hotspot[0] * k, hotspot[1] * k)))
 
 
+# =========================================================================== sounds
+# Little retro menu sounds, made here from sine and square waves (no sound files shipped):
+# a quick two-step blip when the pointer moves onto a button or row, and a bright rising
+# chime when a button is clicked.
+
+SOUND_RATE = 22050
+SOUND_VERSION = 1
+
+
+def _tone(freq, ms, volume=0.5, square=0.35, attack_ms=2, decay=6.0, vibrato=0.0):
+    """One note: mostly sine with some square for a chiptune edge, fading out."""
+    n = int(SOUND_RATE * ms / 1000)
+    attack = max(1, int(SOUND_RATE * attack_ms / 1000))
+    out = []
+    phase = 0.0
+    for i in range(n):
+        t = i / SOUND_RATE
+        f = freq * (1 + vibrato * math.sin(2 * math.pi * 7 * t))
+        phase += 2 * math.pi * f / SOUND_RATE
+        wave = (1 - square) * math.sin(phase) + square * (1.0 if math.sin(phase) >= 0 else -1.0)
+        env = min(1.0, i / attack) * math.exp(-decay * i / n)
+        out.append(volume * env * wave)
+    return out
+
+
+def _mix(parts):
+    """parts: [(start_ms, samples)] -> one track."""
+    end = max(int(SOUND_RATE * s / 1000) + len(x) for s, x in parts)
+    track = [0.0] * end
+    for start, samples in parts:
+        o = int(SOUND_RATE * start / 1000)
+        for i, v in enumerate(samples):
+            track[o + i] += v
+    return track
+
+
+def _wav(samples) -> bytes:
+    import wave
+    peak = max(1e-9, max(abs(v) for v in samples))
+    scale = min(1.0, 0.9 / peak)
+    frames = b"".join(struct.pack("<h", int(max(-1, min(1, v * scale)) * 32767)) for v in samples)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SOUND_RATE)
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+def sound_cursor() -> bytes:
+    """'bwoop bwoop': two short falling blips."""
+    return _wav(_mix([(0, _tone(1480, 38, 0.45, decay=4)), (42, _tone(1175, 46, 0.4, decay=5))]))
+
+
+def sound_confirm() -> bytes:
+    """'bada-bing': two quick rising notes and a ringing high one."""
+    return _wav(_mix([
+        (0, _tone(988, 55, 0.4, decay=3)),            # B5
+        (55, _tone(1319, 55, 0.4, decay=3)),          # E6
+        (110, _tone(1976, 320, 0.45, decay=5, vibrato=0.004)),   # B6, rings out
+        (110, _tone(2637, 260, 0.15, square=0.1, decay=6)),      # sparkle on top
+    ]))
+
+
+SOUNDS = {"cursor": sound_cursor, "confirm": sound_confirm}
+
+
+class Sounds:
+    """Plays the menu sounds without blocking; can be switched off (kept in app.json)."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.dir = home / "sounds"
+        self.paths = {}
+        self.last = 0.0
+        try:
+            self.on = bool(json.loads((home / "app.json").read_text("utf-8")).get("sounds", True))
+        except (OSError, ValueError):
+            self.on = True
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            for name, make in SOUNDS.items():
+                p = self.dir / f"{name}-v{SOUND_VERSION}.wav"
+                if not p.exists():
+                    p.write_bytes(make())
+                self.paths[name] = p
+        except OSError:
+            self.paths = {}
+        self.player = None
+        if not IS_WIN and not IS_MAC:
+            self.player = shutil.which("paplay") or shutil.which("aplay")
+
+    def set_on(self, on: bool):
+        self.on = on
+        p = self.home / "app.json"
+        try:
+            data = json.loads(p.read_text("utf-8")) if p.exists() else {}
+        except (OSError, ValueError):
+            data = {}
+        data["sounds"] = on
+        try:
+            p.write_text(json.dumps(data), "utf-8")
+        except OSError:
+            pass
+
+    def play(self, name):
+        path = self.paths.get(name)
+        if not self.on or path is None:
+            return
+        now = time.time()
+        if name == "cursor" and now - self.last < 0.06:   # sweeping over many buttons: don't machine-gun
+            return
+        self.last = now
+        try:
+            if IS_WIN:
+                import winsound
+                winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            elif IS_MAC:
+                subprocess.Popen(["afplay", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif self.player:
+                subprocess.Popen([self.player, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, RuntimeError):
+            pass
+
+
+SOUND = None   # set by App; Button and GloveList play through it
+
+
+def play_sound(name):
+    if SOUND is not None:
+        SOUND.play(name)
+
+
 # =========================================================================== shortcuts
 
 def mac_app_path() -> Path:
@@ -653,7 +789,12 @@ class Button:
         self._draw()
         self.canvas.bind("<Enter>", lambda e: self._hover(True))
         self.canvas.bind("<Leave>", lambda e: self._hover(False))
-        self.canvas.bind("<Button-1>", lambda e: self.command and self.command())
+        self.canvas.bind("<Button-1>", lambda e: self._click())
+
+    def _click(self):
+        play_sound("confirm")
+        if self.command:
+            self.command()
 
     def _draw(self):
         from tkinter import font as tkfont
@@ -677,6 +818,8 @@ class Button:
             self.canvas.create_image(self.pad - 6, self.h / 2, image=self.glove, anchor="w")
 
     def _hover(self, on):
+        if on and not self.hovering:
+            play_sound("cursor")
         self.hovering = on
         self._draw()
 
@@ -724,6 +867,11 @@ class GloveList:
         self.on_select = None
 
     def _changed(self, event=None):
+        sel = self.tree.selection()
+        if sel != getattr(self, "_last_sel", None):
+            if getattr(self, "_last_sel", None) is not None:
+                play_sound("cursor")
+            self._last_sel = sel
         self.point()
         if self.on_select:
             self.on_select()
@@ -793,6 +941,9 @@ class App:
                 root.iconphoto(True, self._dock)
         except tk.TclError:
             pass
+
+        global SOUND
+        SOUND = Sounds(self.home)
 
         # the glove: next to the selected row, and on the button under the mouse
         selector = self.home / "glove-selector.png"
@@ -1063,6 +1214,8 @@ class App:
         tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["accent"], font=self.f_code).pack(side="left", padx=(8, 6))
         self.btn(bar, "Copy", self.copy_code, small=True).pack(side="left")
         self.btn(bar, "Open log file", self.open_log, "ghost").pack(side="right")
+        self.sound_btn = self.btn(bar, self._sound_label(), self.toggle_sound, "ghost", small=True)
+        self.sound_btn.pack(side="right", padx=(0, 8))
         self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
         # Games
@@ -1369,6 +1522,14 @@ class App:
             ss.Config.write(self.home, cfg.raw)
             self.log_line(f"Stopped syncing {name}.")
         self.after_change()
+
+    def _sound_label(self):
+        return "Sound: on" if SOUND is None or SOUND.on else "Sound: off"
+
+    def toggle_sound(self):
+        if SOUND is not None:
+            SOUND.set_on(not SOUND.on)
+            self.sound_btn.set_text(self._sound_label())
 
     def show_firewall(self, ok):
         if not self.fw_btn.canvas.winfo_exists():
