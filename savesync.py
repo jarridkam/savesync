@@ -1,0 +1,1617 @@
+#!/usr/bin/env python3
+"""savesync: keep game save folders in sync between your devices over home wifi.
+
+Run this same script on every device. Devices with the same pairing code find
+each other on the local network and swap saves:
+
+  * the newest copy of each file wins,
+  * a save deleted on one device is deleted on the others,
+  * anything overwritten or deleted is first copied to a backups folder.
+
+Optionally one device hosts a Save Vault: an ordinary folder holding the newest
+copy of every save (one subfolder per game) that all the other devices sync
+through. The vault can also live on a NAS or shared network drive.
+
+Standard library only, Python 3.8+. See README.md next to this file.
+
+Commands:
+  init                 set up this device (prints a pairing code; use --code on the others)
+  serve                run in the background and sync whenever saves change
+  sync                 sync once, then exit
+  status               show this device's setup and the devices/vault it can see
+  find [GAME]          search for an installed game, pick it, and sync its saves
+  add-game NAME DIR    sync a folder by hand (use the same NAME on every device)
+  remove-game NAME
+  add-peer HOST        sync with a fixed address too (for when auto-discovery is blocked)
+  vault host [DIR]     keep the Save Vault on this device and share it with the others
+  vault use DIR        use a vault folder on a network drive / NAS
+  vault connect HOST   always sync through the vault at HOST[:PORT] (no auto-discovery needed)
+  vault off            stop hosting or using a vault
+  install-autostart    start `serve` automatically at login (macOS, Windows, Linux)
+  install-shortcut     add a savesync app you can open from Applications / Desktop / Start menu
+  uninstall-autostart
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import logging
+import logging.handlers
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+
+VERSION = 2
+HTTP_PORT = 47821          # TCP: file transfer
+DISCOVERY_PORT = 47820     # UDP: finding other devices
+MTIME_TOLERANCE = 2.0      # seconds; SD cards (FAT) only keep mtimes to 2 s
+SETTLE_SECONDS = 10        # leave files alone while a game may still be writing them
+MAX_CLOCK_SKEW = 300       # reject signed requests older or newer than this
+MAX_BODY = 512 * 1024 * 1024
+ANNOUNCE_EVERY = 30
+PEER_TIMEOUT = 120
+POLL_EVERY = 5
+FULL_SYNC_EVERY = 60
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+GAME_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+PEER_ID_RE = re.compile(r"^[0-9a-f-]{8,64}$")
+IGNORE_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+IGNORE_PREFIXES = ("._", ".savesync-")
+LAUNCHD_LABEL = "com.savesync.agent"
+VAULT_META = ".savesync-vault.json"
+VAULT_README = """This is a savesync Save Vault.
+
+It holds the newest copy of your game saves, one folder per game. Your devices
+keep it up to date automatically:
+
+  * a save made on any device shows up here within about 30 seconds,
+  * putting a save file here sends it to every device that has that game,
+  * deleting a save here deletes it on every device too.
+
+Overwritten and deleted files are kept in the hidden .savesync-backups folder.
+Don't rename the game folders; their names must match on every device.
+"""
+
+log = logging.getLogger("savesync")
+FS_LOCK = threading.RLock()
+
+
+class SyncError(Exception):
+    """Something went wrong with one file or one command; safe to carry on."""
+
+
+class PeerRefused(SyncError):
+    def __init__(self, status, message):
+        super().__init__(f"{status}: {message}")
+        self.status = status
+        self.message = message
+
+
+class PeerUnreachable(Exception):
+    """The other device stopped answering (or doesn't trust us); stop syncing with it."""
+
+
+# --------------------------------------------------------------------------- helpers
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sign(key: bytes, *parts: str) -> str:
+    return hmac.new(key, "\n".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def rev_of(fingerprint) -> str:
+    return sha256_hex(repr(fingerprint).encode())[:16]
+
+
+def normalize_code(code: str) -> str:
+    return "".join(ch for ch in code.upper() if ch.isalnum())
+
+
+def format_code(code: str) -> str:
+    raw = normalize_code(code)
+    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def new_code() -> str:
+    return format_code("".join(secrets.choice(CODE_ALPHABET) for _ in range(16)))
+
+
+def ignored(name: str) -> bool:
+    return name in IGNORE_NAMES or name.startswith(IGNORE_PREFIXES)
+
+
+def expand_path(path) -> Path:
+    if isinstance(path, Path):
+        return path
+    return Path(os.path.expandvars(os.path.expanduser(path)))
+
+
+def savesync_home() -> Path:
+    env = os.environ.get("SAVESYNC_HOME")
+    return Path(env).expanduser() if env else Path.home() / ".savesync"
+
+
+def load_gamefinder():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import gamefinder
+    return gamefinder
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:64]
+    return slug if GAME_NAME_RE.match(slug or "") else "game"
+
+
+def parse_host_port(text: str, default_port: int):
+    text = text.strip()
+    if text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        return host, int(port)
+    return text, default_port
+
+
+# --------------------------------------------------------------------------- config
+
+class Config:
+    def __init__(self, home: Path):
+        self.home = home
+        self.path = home / "config.json"
+        if not self.path.exists():
+            raise SyncError(f"This device isn't set up yet. Run: {Path(sys.argv[0]).name} init")
+        data = json.loads(self.path.read_text("utf-8"))
+        self.raw = data
+        self.device_name = data["device_name"]
+        self.device_id = data["device_id"]
+        self.code = data["pairing_code"]
+        self.key = hashlib.sha256(b"savesync-v1:" + normalize_code(self.code).encode()).digest()
+        self.port = int(data.get("port", HTTP_PORT))
+        self.discovery_port = int(data.get("discovery_port", DISCOVERY_PORT))
+        self.peers = list(data.get("peers", []))
+        self.keep_backups = int(data.get("keep_backups", 30))
+        self.games = {}
+        for name, path in data.get("games", {}).items():
+            if not GAME_NAME_RE.match(name):
+                raise SyncError(f"Game name {name!r} may only use letters, digits, '.', '_' and '-'")
+            self.games[name] = Folder(name, expand_path(path), self, home / "backups")
+        vault = data.get("vault")
+        self.vault_mode = vault.get("mode") if vault else None   # "host", "use" or "connect"
+        self.vault = Vault(self, vault["path"]) if vault and "path" in vault else None
+        self.vault_host = None                                     # (host, port) for "connect"
+        if vault and vault.get("mode") == "connect":
+            self.vault_host = (vault["host"], int(vault.get("port", HTTP_PORT)))
+
+    @staticmethod
+    def write(home: Path, data: dict):
+        home.mkdir(parents=True, exist_ok=True)
+        path = home / "config.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", "utf-8")
+        os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- local folders
+
+class Folder:
+    """One game's save folder (on this device, or inside a vault)."""
+
+    def __init__(self, game: str, root: Path, cfg: Config, backup_root: Path):
+        self.game = game
+        self.root = root
+        self.cfg = cfg
+        self.backup_root = backup_root
+        self._hashes = {}
+
+    def _walk(self):
+        if not self.root.is_dir():
+            return
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(d for d in dirnames if not ignored(d))
+            for fn in sorted(filenames):
+                if ignored(fn):
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                yield Path(full).relative_to(self.root).as_posix(), full, st
+
+    def fingerprint(self):
+        return tuple((rel, st.st_size, st.st_mtime_ns) for rel, _, st in self._walk())
+
+    def _entry(self, rel, full, st):
+        key = (rel, st.st_size, st.st_mtime_ns)
+        digest = self._hashes.get(key)
+        if digest is None:
+            h = hashlib.sha256()
+            with open(full, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            self._hashes[key] = digest
+        return {
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "sha256": digest,
+            "busy": abs(time.time() - st.st_mtime) < SETTLE_SECONDS,
+        }
+
+    def scan(self) -> dict:
+        out = {}
+        for rel, full, st in self._walk():
+            try:
+                out[rel] = self._entry(rel, full, st)
+            except OSError:
+                continue
+        return out
+
+    def resolve(self, rel: str) -> Path:
+        parts = rel.split("/")
+        if (not rel or "\\" in rel or ":" in rel or "\x00" in rel
+                or any(p in ("", ".", "..") or ignored(p) for p in parts)):
+            raise SyncError(f"refusing unsafe path {rel!r}")
+        target = self.root.joinpath(*parts)
+        root_real = os.path.realpath(self.root)
+        if os.path.commonpath([root_real, os.path.realpath(target)]) != root_real:
+            raise SyncError(f"refusing path outside the save folder: {rel!r}")
+        return target
+
+    def info(self, rel: str):
+        target = self.resolve(rel)
+        try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            return None
+        return self._entry(rel, str(target), st)
+
+    def read(self, rel: str) -> bytes:
+        return self.resolve(rel).read_bytes()
+
+    def write(self, rel: str, data: bytes, mtime: float, expect_sha):
+        """Atomically replace `rel`. `expect_sha` is the sha we believe is there now
+        (None = file shouldn't exist); if the game changed it meanwhile we back off."""
+        if not math.isfinite(mtime):
+            raise SyncError("bad modification time")
+        target = self.resolve(rel)
+        with FS_LOCK:
+            cur = self.info(rel)
+            if (cur["sha256"] if cur else None) != expect_sha:
+                raise SyncError(f"{rel} changed during sync; will retry")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if cur:
+                self._backup(rel, target, move=False)
+            tmp = target.with_name(f".savesync-tmp-{uuid.uuid4().hex}")
+            try:
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.utime(tmp, (mtime, mtime))
+                os.replace(tmp, target)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+
+    def delete(self, rel: str, expect_sha: str):
+        target = self.resolve(rel)
+        with FS_LOCK:
+            cur = self.info(rel)
+            if cur is None:
+                return
+            if cur["sha256"] != expect_sha:
+                raise SyncError(f"{rel} changed; not deleting it")
+            self._backup(rel, target, move=True)
+
+    def _backup(self, rel: str, path: Path, move: bool):
+        base = self.backup_root / self.game
+        dest = base / time.strftime("%Y%m%d-%H%M%S") / Path(*rel.split("/"))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:6]}")
+        if move:
+            shutil.move(str(path), str(dest))
+        else:
+            shutil.copy2(path, dest)
+        stamps = sorted(p for p in base.iterdir() if p.is_dir())
+        for old in stamps[:-self.cfg.keep_backups] if self.cfg.keep_backups > 0 else []:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- stores
+# A store is a set of game folders that can be synced: this device's own save
+# folders, or a vault. The HTTP server serves one store; LocalPeer wraps one.
+
+class DeviceStore:
+    is_vault = False
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.id = cfg.device_id
+        self.name = cfg.device_name
+
+    def games(self):
+        return sorted(self.cfg.games)
+
+    def folder(self, game):
+        return self.cfg.games.get(game)
+
+    def fingerprint(self):
+        return tuple((n, f.fingerprint()) for n, f in sorted(self.cfg.games.items()))
+
+
+class Vault:
+    """A folder holding the newest copy of every save: <vault>/<game>/<files>.
+
+    It accepts any game, so a game only one device has still gets kept here.
+    """
+    is_vault = True
+
+    def __init__(self, cfg: Config, path):
+        self.cfg = cfg
+        self.root = expand_path(path)
+        self.id = None
+        self.name = None
+        self._folders = {}
+
+    def available(self) -> bool:
+        meta = self.root / VAULT_META
+        if self.id:
+            return meta.exists()
+        try:
+            data = json.loads(meta.read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        vid = str(data.get("id", ""))
+        if not PEER_ID_RE.match(vid):
+            return False
+        self.id, self.name = vid, str(data.get("name") or "Save Vault")
+        return True
+
+    def create(self, name: str):
+        self.root.mkdir(parents=True, exist_ok=True)
+        meta = self.root / VAULT_META
+        if not meta.exists():
+            meta.write_text(json.dumps({"id": str(uuid.uuid4()), "name": name, "version": VERSION}), "utf-8")
+        readme = self.root / "README.txt"
+        if not readme.exists():
+            readme.write_text(VAULT_README, "utf-8")
+        if not self.available():
+            raise SyncError(f"Couldn't set up a vault in {self.root}")
+
+    def games(self):
+        try:
+            return sorted(d.name for d in self.root.iterdir()
+                          if d.is_dir() and GAME_NAME_RE.match(d.name) and not ignored(d.name))
+        except OSError:
+            return []
+
+    def folder(self, game):
+        if not GAME_NAME_RE.match(game or "") or ignored(game):
+            return None
+        f = self._folders.get(game)
+        if f is None:
+            f = self._folders[game] = Folder(game, self.root / game, self.cfg,
+                                             self.root / ".savesync-backups")
+        return f
+
+    def fingerprint(self):
+        return tuple((g, self.folder(g).fingerprint()) for g in self.games())
+
+
+def store_info(store):
+    return {"device": store.name, "id": store.id, "games": store.games(),
+            "vault": store.is_vault, "rev": rev_of(store.fingerprint()), "version": VERSION}
+
+
+def apply_put(folder: Folder, rel, body: bytes, mtime: float) -> str:
+    sha = sha256_hex(body)
+    with FS_LOCK:
+        cur = folder.info(rel)
+        if cur and cur["sha256"] == sha:
+            return "same"
+        if cur and cur["busy"]:
+            raise PeerRefused(409, "file is being written right now")
+        if cur and cur["mtime"] > mtime + MTIME_TOLERANCE:
+            raise PeerRefused(409, "this side has a newer copy")
+        folder.write(rel, body, mtime, cur["sha256"] if cur else None)
+    return "written"
+
+
+def apply_delete(folder: Folder, rel, sha) -> str:
+    with FS_LOCK:
+        cur = folder.info(rel)
+        if cur is None:
+            return "gone"
+        if cur["sha256"] != sha:
+            raise PeerRefused(409, "this side has a different copy")
+        folder.delete(rel, cur["sha256"])
+    return "deleted"
+
+
+# --------------------------------------------------------------------------- server
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"   # on Windows this would let two servers share the port
+
+    def __init__(self, cfg: Config, store):
+        self.cfg = cfg
+        self.store = store
+        super().__init__(("", cfg.port), Handler)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = f"savesync/{VERSION}"
+
+    def log_message(self, fmt, *args):
+        log.debug("http %s " + fmt, self.client_address[0], *args)
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def _handle(self, method):
+        cfg = self.server.cfg
+        req_sig = self.headers.get("X-Savesync-Sig", "")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= MAX_BODY:
+                return self._reply(413, {"error": "too large"}, "")
+            body = self.rfile.read(length) if length else b""
+            ts = self.headers.get("X-Savesync-Time", "")
+            expected = sign(cfg.key, method, self.path, ts, sha256_hex(body))
+            if (not ts.isdigit() or abs(time.time() - int(ts)) > MAX_CLOCK_SKEW
+                    or not hmac.compare_digest(expected, req_sig)):
+                log.warning("Rejected a request from %s (different pairing code, or its clock is off)",
+                            self.client_address[0])
+                return self._reply(401, {"error": "unauthorized"}, "")
+            url = urllib.parse.urlsplit(self.path)
+            query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
+            sender = urllib.parse.unquote(self.headers.get("X-Savesync-From", "")) or self.client_address[0]
+            status, payload, headers = dispatch(self.server.store, method, url.path, query, body, sender)
+        except PeerRefused as e:
+            status, payload, headers = e.status, {"error": e.message}, {}
+        except SyncError as e:
+            status, payload, headers = 400, {"error": str(e)}, {}
+        except Exception as e:  # keep serving whatever happens
+            log.exception("error handling %s %s", method, self.path)
+            status, payload, headers = 500, {"error": str(e)}, {}
+        self._reply(status, payload, req_sig, headers)
+
+    def _reply(self, status, payload, req_sig, headers=None):
+        is_bytes = isinstance(payload, bytes)
+        data = payload if is_bytes else json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/octet-stream" if is_bytes else "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        if req_sig:
+            self.send_header("X-Savesync-Sig", sign(self.server.cfg.key, "resp", req_sig, sha256_hex(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def dispatch(store, method, path, q, body, sender):
+    if method == "GET" and path == "/v1/info":
+        return 200, store_info(store), {}
+    folder = store.folder(q.get("game", ""))
+    if folder is None:
+        return 404, {"error": "unknown game"}, {}
+    if method == "GET" and path == "/v1/manifest":
+        return 200, {"files": folder.scan()}, {}
+    rel = q.get("path", "")
+    if path != "/v1/file":
+        return 404, {"error": "not found"}, {}
+    where = "vault" if store.is_vault else folder.game
+
+    if method == "GET":
+        cur = folder.info(rel)
+        if cur is None:
+            return 404, {"error": "no such file"}, {}
+        return 200, folder.read(rel), {"X-Savesync-Mtime": repr(cur["mtime"])}
+
+    if method == "PUT":
+        try:
+            mtime = float(q.get("mtime", ""))
+        except ValueError:
+            raise SyncError("bad modification time")
+        result = apply_put(folder, rel, body, mtime)
+        if result == "written":
+            log.info("%s: received %s/%s from %s", where, folder.game, rel, sender)
+        return 200, {"result": result}, {}
+
+    if method == "DELETE":
+        result = apply_delete(folder, rel, q.get("sha256"))
+        if result == "deleted":
+            log.info("%s: removed %s/%s (deleted on %s; copy kept in backups)", where, folder.game, rel, sender)
+        return 200, {"result": result}, {}
+
+    return 405, {"error": "method not allowed"}, {}
+
+
+# --------------------------------------------------------------------------- peers
+# The sync engine only needs `key`, `label`, `rev`, `is_vault` and info(),
+# manifest(), get(), put(), delete(), so other kinds of device (an FTP server on
+# a 3DS or Vita, say) can be added as new peer classes.
+
+class HttpPeer:
+    """Another device running `savesync.py serve` (possibly hosting a vault)."""
+
+    def __init__(self, cfg: Config, host: str, port: int, name=None, is_vault=False, rev=None):
+        self.cfg, self.host, self.port, self.name = cfg, host, port, name
+        self.is_vault, self.rev = is_vault, rev
+        self.key = (host, port)
+        self.timeout = 30
+
+    @property
+    def label(self):
+        return self.name or f"{self.host}:{self.port}"
+
+    def _request(self, method, path, params=None, body=b""):
+        target = path + ("?" + urllib.parse.urlencode(params) if params else "")
+        ts = str(int(time.time()))
+        sig = sign(self.cfg.key, method, target, ts, sha256_hex(body))
+        headers = {
+            "X-Savesync-Time": ts,
+            "X-Savesync-Sig": sig,
+            "X-Savesync-From": urllib.parse.quote(self.cfg.device_name),
+            "Content-Length": str(len(body)),
+        }
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        try:
+            conn.request(method, target, body=body or None, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except (OSError, http.client.HTTPException) as e:
+            raise PeerUnreachable(f"can't reach {self.label}: {e}") from e
+        finally:
+            conn.close()
+        if resp.status == 401:
+            raise PeerUnreachable(f"{self.label} rejected us: check both devices use the same "
+                                  f"pairing code and have the right time set")
+        if not hmac.compare_digest(resp.getheader("X-Savesync-Sig", ""),
+                                   sign(self.cfg.key, "resp", sig, sha256_hex(data))):
+            raise PeerUnreachable(f"{self.label}'s reply failed verification (different pairing code?)")
+        if resp.status >= 400:
+            try:
+                message = json.loads(data).get("error", "")
+            except ValueError:
+                message = data[:200].decode("utf-8", "replace")
+            raise PeerRefused(resp.status, message)
+        return resp, data
+
+    def info(self):
+        info = json.loads(self._request("GET", "/v1/info")[1])
+        self.name = self.name or info.get("device")
+        return info
+
+    def manifest(self, game):
+        files = json.loads(self._request("GET", "/v1/manifest", {"game": game})[1]).get("files", {})
+        good = {}
+        for rel, e in files.items():
+            if (isinstance(e, dict) and isinstance(e.get("sha256"), str)
+                    and isinstance(e.get("mtime"), (int, float)) and math.isfinite(e["mtime"])):
+                good[rel] = e
+        return good
+
+    def get(self, game, rel):
+        return self._request("GET", "/v1/file", {"game": game, "path": rel})[1]
+
+    def put(self, game, rel, data, mtime):
+        self._request("PUT", "/v1/file", {"game": game, "path": rel, "mtime": repr(mtime)}, data)
+
+    def delete(self, game, rel, sha):
+        self._request("DELETE", "/v1/file", {"game": game, "path": rel, "sha256": sha})
+
+
+class LocalPeer:
+    """A store this process can reach as a plain folder: a vault on this disk or a mounted share."""
+
+    def __init__(self, store):
+        self.store = store
+        self.is_vault = store.is_vault
+        self.key = ("local", str(getattr(store, "root", store.id)))
+
+    @property
+    def label(self):
+        return self.store.name
+
+    @property
+    def rev(self):
+        return rev_of(self.store.fingerprint())
+
+    def info(self):
+        return store_info(self.store)
+
+    def _folder(self, game):
+        f = self.store.folder(game)
+        if f is None:
+            raise SyncError(f"unknown game {game!r}")
+        return f
+
+    def manifest(self, game):
+        return self._folder(game).scan()
+
+    def get(self, game, rel):
+        return self._folder(game).read(rel)
+
+    def put(self, game, rel, data, mtime):
+        apply_put(self._folder(game), rel, data, mtime)
+
+    def delete(self, game, rel, sha):
+        apply_delete(self._folder(game), rel, sha)
+
+
+# --------------------------------------------------------------------------- discovery
+
+def local_ipv4s():
+    ips = set()
+    try:
+        ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:  # finds the address of the main network interface; sends nothing
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.254.254.254", 1))
+            ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return {ip for ip in ips if not ip.startswith("127.")}
+
+
+def broadcast_addresses():
+    addrs = {"255.255.255.255"}
+    addrs.update(ip.rsplit(".", 1)[0] + ".255" for ip in local_ipv4s())  # assumes a /24 home network
+    return addrs
+
+
+class Discovery:
+    """Finds other savesync devices with signed UDP broadcasts.
+
+    Announcements carry a short `rev` of what the sender serves, so others can
+    tell right away when there's something new to fetch.
+    """
+
+    def __init__(self, cfg: Config, store, serving: bool):
+        self.cfg, self.store, self.serving = cfg, store, serving
+        self.rev = ""
+        self.peers = {}
+        self.lock = threading.Lock()
+        self.sock = None
+        self.own_ids = {cfg.device_id, store.id}
+
+    def _sig(self, kind, id_, name, port, serving, vault, rev, ts):
+        return sign(self.cfg.key, "disc", kind, id_, name, str(port), str(serving), str(vault), rev, ts)
+
+    def message(self, kind):
+        s = self.store
+        ts = str(int(time.time()))
+        msg = {"app": "savesync", "v": VERSION, "type": kind, "id": s.id, "name": s.name,
+               "port": self.cfg.port, "serving": self.serving, "vault": s.is_vault,
+               "rev": self.rev, "ts": ts}
+        msg["sig"] = self._sig(kind, s.id, s.name, self.cfg.port, self.serving, s.is_vault, self.rev, ts)
+        return json.dumps(msg).encode()
+
+    def parse(self, data):
+        try:
+            m = json.loads(data)
+            if m.get("app") != "savesync" or m.get("id") in self.own_ids:
+                return None
+            expected = self._sig(m["type"], m["id"], m["name"], m["port"], m["serving"],
+                                 m["vault"], m["rev"], m["ts"])
+            if not hmac.compare_digest(expected, m["sig"]) or abs(time.time() - int(m["ts"])) > MAX_CLOCK_SKEW:
+                return None
+            return m
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def _remember(self, m, host):
+        if m.get("serving"):
+            with self.lock:
+                self.peers[m["id"]] = {"id": m["id"], "name": m["name"], "host": host,
+                                       "port": int(m["port"]), "vault": bool(m["vault"]),
+                                       "rev": str(m["rev"]), "seen": time.time()}
+
+    def start(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("", self.cfg.discovery_port))
+        self.sock = sock
+        threading.Thread(target=self._listen, daemon=True).start()
+
+    def _listen(self):
+        while True:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except OSError:
+                time.sleep(1)
+                continue
+            m = self.parse(data)
+            if not m:
+                continue
+            self._remember(m, addr[0])
+            if m["type"] == "probe":
+                try:
+                    self.sock.sendto(self.message("announce"), addr)
+                except OSError:
+                    pass
+
+    def broadcast(self, kind, sock=None):
+        sock = sock or self.sock
+        data = self.message(kind)
+        for addr in broadcast_addresses():
+            try:
+                sock.sendto(data, (addr, self.cfg.discovery_port))
+            except OSError as e:
+                log.debug("broadcast to %s failed: %s", addr, e)
+
+    def probe(self, wait=2.0):
+        """One-off search: ask everyone to answer, collect replies for `wait` seconds."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("", 0))
+            self.broadcast("probe", sock)
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                sock.settimeout(max(0.05, deadline - time.time()))
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                except OSError:
+                    continue
+                m = self.parse(data)
+                if m:
+                    self._remember(m, addr[0])
+        return self.current()
+
+    def current(self):
+        now = time.time()
+        with self.lock:
+            return [dict(p) for p in self.peers.values() if now - p["seen"] < PEER_TIMEOUT]
+
+
+def collect_peers(cfg: Config, found, extra=()):
+    """Everything this device should sync with right now, keyed by peer.key.
+
+    When a vault is around (reachable as a folder, or announced on the network)
+    devices only sync with the vault, so every save goes through one place.
+    """
+    peers = {}
+    if cfg.vault and cfg.vault.available():
+        lp = LocalPeer(cfg.vault)
+        peers[lp.key] = lp
+    if cfg.vault_host:
+        host, port = cfg.vault_host
+        hp = HttpPeer(cfg, host, port, is_vault=True)
+        peers[hp.key] = hp
+    have_vault = bool(peers) or any(p["vault"] for p in found)
+    for p in found:
+        if have_vault and not p["vault"]:
+            continue
+        hp = HttpPeer(cfg, p["host"], p["port"], p["name"], p["vault"], p["rev"])
+        peers[hp.key] = hp
+    for text in list(cfg.peers) + list(extra):
+        host, port = parse_host_port(text, HTTP_PORT)
+        peers.setdefault((host, port), HttpPeer(cfg, host, port))
+    return peers
+
+
+# --------------------------------------------------------------------------- sync engine
+
+class Result:
+    def __init__(self):
+        self.pulled = self.pushed = self.deleted_here = self.deleted_there = 0
+        self.busy = False
+        self.reached = 0
+
+    def changed(self):
+        return self.pulled + self.pushed + self.deleted_here + self.deleted_there
+
+
+def state_path(cfg, peer_id):
+    return cfg.home / "state" / f"{peer_id}.json"
+
+
+def load_state(cfg, peer_id):
+    try:
+        return json.loads(state_path(cfg, peer_id).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(cfg, peer_id, state):
+    path = state_path(cfg, peer_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1), "utf-8")
+    os.replace(tmp, path)
+
+
+def sync_all(cfg: Config, peers, dry_run=False) -> Result:
+    result = Result()
+    done_ids = set()
+    for peer in peers:
+        try:
+            info = peer.info()
+            peer_id = str(info.get("id", ""))
+            if not PEER_ID_RE.match(peer_id) or peer_id == cfg.device_id or peer_id in done_ids:
+                continue
+            done_ids.add(peer_id)
+            result.reached += 1
+            if info.get("vault"):
+                shared = sorted(cfg.games)          # a vault takes every game
+            else:
+                shared = sorted(set(cfg.games) & set(info.get("games", [])))
+                if not shared:
+                    log.info("%s has no games in common with this device", peer.label)
+            state = load_state(cfg, peer_id)
+            for game in shared:
+                state[game] = sync_game(cfg.games[game], peer, state.get(game, {}), result, dry_run)
+                if not dry_run:
+                    save_state(cfg, peer_id, state)
+        except PeerUnreachable as e:
+            log.warning("%s", e)
+        except (SyncError, ValueError) as e:
+            log.warning("%s: %s", peer.label, e)
+    return result
+
+
+def sync_game(folder: Folder, peer, base: dict, result: Result, dry_run: bool) -> dict:
+    """Two-way sync of one game with one peer.
+
+    `base` maps each file to the sha256 both sides agreed on last time. It is what
+    tells "deleted over there" apart from "new over here".
+    """
+    game = folder.game
+    local = folder.scan()
+    remote = peer.manifest(game)
+    new_base = {}
+    note = "would " if dry_run else ""
+
+    for rel in sorted(set(local) | set(remote)):
+        l, r = local.get(rel), remote.get(rel)
+        if (l and l["busy"]) or (r and r.get("busy")):
+            result.busy = True
+            if rel in base:
+                new_base[rel] = base[rel]
+            continue
+
+        if l and r and l["sha256"] == r["sha256"]:
+            new_base[rel] = l["sha256"]
+            continue
+
+        if l and r:
+            if r["mtime"] > l["mtime"] + MTIME_TOLERANCE:
+                action = "pull"
+            elif l["mtime"] > r["mtime"] + MTIME_TOLERANCE:
+                action = "push"
+            else:
+                log.warning("%s: %s differs on %s but was saved at the same moment; leaving both alone",
+                            game, rel, peer.label)
+                if rel in base:
+                    new_base[rel] = base[rel]
+                continue
+        elif l:
+            action = "delete_here" if base.get(rel) == l["sha256"] else "push"
+        else:
+            action = "delete_there" if base.get(rel) == r["sha256"] else "pull"
+
+        try:
+            if action == "pull":
+                log.info("%s: %sget %s from %s", game, note, rel, peer.label)
+                if not dry_run:
+                    data = peer.get(game, rel)
+                    if sha256_hex(data) != r["sha256"]:
+                        raise SyncError(f"{rel} changed on {peer.label} mid-sync; will retry")
+                    folder.write(rel, data, r["mtime"], l["sha256"] if l else None)
+                    result.pulled += 1
+                new_base[rel] = r["sha256"]
+            elif action == "push":
+                log.info("%s: %ssend %s to %s", game, note, rel, peer.label)
+                if not dry_run:
+                    data = folder.read(rel)
+                    if sha256_hex(data) != l["sha256"]:
+                        raise SyncError(f"{rel} changed on this device mid-sync; will retry")
+                    peer.put(game, rel, data, l["mtime"])
+                    result.pushed += 1
+                new_base[rel] = l["sha256"]
+            elif action == "delete_here":
+                log.info("%s: %sremove %s (deleted on %s; copy kept in backups)",
+                         game, note, rel, peer.label)
+                if not dry_run:
+                    folder.delete(rel, l["sha256"])
+                    result.deleted_here += 1
+            elif action == "delete_there":
+                log.info("%s: %sremove %s from %s (deleted here)", game, note, rel, peer.label)
+                if not dry_run:
+                    peer.delete(game, rel, r["sha256"])
+                    result.deleted_there += 1
+        except (SyncError, OSError) as e:
+            log.warning("%s: skipped %s: %s", game, rel, e)
+            if isinstance(e, PeerRefused) and e.status == 409:
+                result.busy = True  # try again shortly
+            if rel in base:
+                new_base[rel] = base[rel]
+    return new_base if not dry_run else base
+
+
+# --------------------------------------------------------------------------- commands
+
+def autostart_installed() -> bool:
+    if sys.platform == "darwin":
+        return (Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist").exists()
+    if os.name == "nt":
+        return (Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu"
+                / "Programs" / "Startup" / "savesync.cmd").exists()
+    return SYSTEMD_UNIT.exists()
+
+
+def restart_hint():
+    if autostart_installed():
+        print("Run `install-autostart` again to restart savesync with the new settings.")
+    else:
+        print("Restart `serve` if it's running.")
+
+
+def default_device_name():
+    return socket.gethostname().split(".")[0] or "device"
+
+
+def init_device(home: Path, name=None, code=None, force=False) -> str:
+    """Create this device's config. Returns the pairing code (new one if `code` is empty)."""
+    path = home / "config.json"
+    if path.exists() and not force:
+        raise SyncError(f"Already set up ({path}). Use --force to start over.")
+    code = format_code(code) if code else new_code()
+    if len(normalize_code(code)) < 8:
+        raise SyncError("Pairing code is too short")
+    Config.write(home, {
+        "device_name": name or default_device_name(),
+        "device_id": str(uuid.uuid4()),
+        "pairing_code": code,
+        "port": HTTP_PORT,
+        "discovery_port": DISCOVERY_PORT,
+        "games": {},
+        "peers": [],
+        "keep_backups": 30,
+    })
+    return code
+
+
+def cmd_init(args, home):
+    name = args.name or default_device_name()
+    code = init_device(home, name, args.code, args.force)
+    print(f"Set up {name!r}. Config: {home / 'config.json'}")
+    if not args.code:
+        print("\nPairing code for your other devices (keep it private):\n")
+        print(f"    {code}\n")
+        print(f"On each other device run:  python savesync.py init --code {code}")
+    if sys.stdin is not None and sys.stdin.isatty():
+        print("\nNow pick the games to sync.")
+        find_loop(home)
+    else:
+        print("\nNext, pick the games to sync:  python savesync.py find")
+
+
+# --------------------------------------------------------------------------- picking games
+
+def ask(prompt, default=""):
+    try:
+        answer = input(prompt).strip()
+    except EOFError:
+        raise SyncError("Cancelled.")
+    return answer or default
+
+
+def choose(count, prompt):
+    while True:
+        answer = ask(f"{prompt} [1-{count}, Enter = 1, q = skip]: ", "1")
+        if answer.lower() in ("q", "quit", "skip"):
+            return None
+        if answer.isdigit() and 1 <= int(answer) <= count:
+            return int(answer) - 1
+        print("  Type a number from the list.")
+
+
+def known_game_names(cfg):
+    """Game names the vault and other devices already use, so this device can match them."""
+    names = set()
+    if cfg.vault and cfg.vault.available():
+        names.update(cfg.vault.games())
+    try:
+        found = Discovery(cfg, DeviceStore(cfg), serving=False).probe(1.5)
+    except OSError:
+        found = []
+    for peer in collect_peers(cfg, found).values():
+        try:
+            names.update(peer.info().get("games", []))
+        except (PeerUnreachable, SyncError):
+            pass
+    return sorted(names)
+
+
+def pick_game(home, gf, term):
+    """Search -> pick a game -> pick its save folder -> name it. True if a game was added."""
+    cfg = Config(home)
+    if len(gf.norm(term)) < 2:
+        print("Type at least two letters of the game's name.")
+        return False
+    games = gf.search_games(term)
+    if not games:
+        print(f"No installed games match {term!r}. Try a shorter part of the name.")
+        return False
+    if len(games) == 1:
+        game = games[0]
+        print(f"Found {game.name} [{game.source}]")
+    else:
+        for i, g in enumerate(games, 1):
+            print(f"  {i}) {g.name}  [{g.source}]")
+        idx = choose(len(games), "Which game?")
+        if idx is None:
+            return False
+        game = games[idx]
+
+    print(f"Looking for {game.name}'s saves...")
+    cands = gf.find_save_folders(game)
+    if not cands:
+        print(f"Couldn't find any saves for {game.name} on this device.")
+        for hint in getattr(game, "cloud_hints", []):
+            print(f"  Steam says they go in a folder ending in: {hint}")
+        print("Play it and save once, then search again, or add the folder yourself with add-game NAME FOLDER.")
+        return False
+    for i, c in enumerate(cands, 1):
+        print(f"  {i}) {c.describe()}")
+    idx = choose(len(cands), "Which folder holds the saves?")
+    if idx is None:
+        return False
+    folder = cands[idx].path
+
+    known = known_game_names(cfg)
+    suggestion = slugify(game.name)
+    for n in known:
+        if gf.name_match(gf.norm(n), "", game.keys) or gf.norm(n) == gf.norm(suggestion):
+            suggestion = n
+            break
+    if known:
+        print(f"Names your other devices use: {', '.join(known)}  (same name = synced together)")
+    while True:
+        name = ask(f"Name for this game [{suggestion}]: ", suggestion)
+        if GAME_NAME_RE.match(name):
+            break
+        print("  Use letters, digits, '.', '_' or '-' (e.g. disco-elysium).")
+    old = cfg.raw.get("games", {}).get(name)
+    if old and expand_path(old) != folder:
+        if ask(f"'{name}' already syncs {old}. Replace it? [y/N]: ", "n").lower() not in ("y", "yes"):
+            return False
+    cfg.raw.setdefault("games", {})[name] = str(folder)
+    Config.write(home, cfg.raw)
+    print(f"Added: '{name}' syncs {gf.pretty(folder)}")
+    return True
+
+
+def find_loop(home, term=None):
+    gf = load_gamefinder()
+    added = False
+    while True:
+        try:
+            term = term or ask("Search for a game (part of its name, Enter when done): ")
+        except SyncError:  # input closed
+            print()
+            term = ""
+        if not term:
+            break
+        added = pick_game(home, gf, term) or added
+        term = None
+        print()
+    cfg = Config(home)
+    if cfg.games:
+        print("Syncing: " + ", ".join(f"{n} ({gf.pretty(f.root)})" for n, f in sorted(cfg.games.items())))
+    return added
+
+
+def cmd_find(args, home):
+    Config(home)  # must be set up first
+    if args.list:  # just show what would be found
+        gf = load_gamefinder()
+        for game in gf.search_games(args.term or ""):
+            print(f"{game.name}  [{game.source}]")
+            cands = gf.find_save_folders(game)
+            for c in cands[:3]:
+                print(f"  - {c.describe()}")
+            if not cands:
+                print("  - no saves found" + "".join(f"; Steam expects .../{h}" for h in game.cloud_hints))
+        return 0
+    if find_loop(home, args.term):
+        restart_hint()
+    return 0
+
+
+def cmd_add_game(args, home):
+    if not GAME_NAME_RE.match(args.name):
+        raise SyncError("Game name may only use letters, digits, '.', '_' and '-' (not starting with '.' or '-')")
+    cfg = Config(home)
+    cfg.raw.setdefault("games", {})[args.name] = args.path
+    Config.write(home, cfg.raw)
+    root = Config(home).games[args.name].root
+    print(f"Syncing {args.name!r} from {root}" + ("" if root.is_dir() else "  (folder doesn't exist yet)"))
+    print("Use the same name on your other devices.")
+    restart_hint()
+
+
+def cmd_remove_game(args, home):
+    cfg = Config(home)
+    if cfg.raw.get("games", {}).pop(args.name, None) is None:
+        raise SyncError(f"No game called {args.name!r}")
+    Config.write(home, cfg.raw)
+    print(f"Stopped syncing {args.name!r} (files left as they are).")
+    restart_hint()
+
+
+def cmd_add_peer(args, home):
+    cfg = Config(home)
+    if args.host not in cfg.raw.setdefault("peers", []):
+        cfg.raw["peers"].append(args.host)
+    Config.write(home, cfg.raw)
+    print(f"Will also sync with {args.host}")
+    restart_hint()
+
+
+def cmd_vault(args, home):
+    cfg = Config(home)
+    if args.action == "off":
+        cfg.raw.pop("vault", None)
+        Config.write(home, cfg.raw)
+        print("This device no longer hosts or uses a vault (the vault folder itself is left alone).")
+        restart_hint()
+        return
+    if args.action == "host":
+        path = expand_path(args.path or str(Path.home() / "SaveVault"))
+        vault = Vault(cfg, path)
+        vault.create(args.name or f"{cfg.device_name} vault")
+        cfg.raw["vault"] = {"mode": "host", "path": str(path)}
+        if args.port:
+            cfg.raw["port"] = args.port
+        Config.write(home, cfg.raw)
+        port = cfg.raw.get("port", HTTP_PORT)
+        addrs = sorted(local_ipv4s())
+        print(f"This device now hosts the Save Vault at {path}")
+        print("Devices on the same wifi find it automatically. To point a device at it by address:")
+        for a in addrs or ["<this device's IP>"]:
+            print(f"  python savesync.py vault connect {a}" + (f":{port}" if port != HTTP_PORT else ""))
+        print("To browse it from other computers, share that folder:")
+        print("  Mac:     System Settings > General > Sharing > File Sharing > (i) > add the folder")
+        print("  Windows: right-click the folder > Properties > Sharing > Share")
+    elif args.action == "connect":
+        host, port = parse_host_port(args.host, HTTP_PORT)
+        peer = HttpPeer(cfg, host, port)
+        peer.timeout = 8
+        try:
+            info = peer.info()
+            if not info.get("vault"):
+                raise SyncError(f"{host}:{port} is a savesync device but doesn't host a vault. "
+                                f"Run `vault host` there first.")
+            print(f"Connected to {info.get('device')} at {host}:{port}.")
+        except PeerUnreachable as e:
+            print(f"Couldn't check the host right now ({e}). Saved anyway; it'll be used once it's reachable.")
+        cfg.raw["vault"] = {"mode": "connect", "host": host, "port": port}
+        Config.write(home, cfg.raw)
+        print(f"This device will always sync through the vault at {host}:{port}.")
+    else:  # use
+        path = expand_path(args.path)
+        if not path.is_dir():
+            raise SyncError(f"{path} isn't reachable. Connect the network drive first.")
+        vault = Vault(cfg, path)
+        if not vault.available():
+            vault.create(args.name or "Save Vault")
+            print(f"Created a new vault in {path}")
+        cfg.raw["vault"] = {"mode": "use", "path": str(path)}
+        Config.write(home, cfg.raw)
+        print(f"This device will sync with the vault at {path} whenever it's reachable.")
+    restart_hint()
+
+
+def cmd_status(args, home):
+    cfg = Config(home)
+    print(f"Device:       {cfg.device_name}")
+    print(f"Config:       {cfg.path}")
+    print(f"Pairing code: {cfg.code}")
+    print(f"This device's addresses: {', '.join(sorted(local_ipv4s())) or 'unknown'} (port {cfg.port})")
+    print("Games:")
+    for name, f in sorted(cfg.games.items()):
+        if f.root.is_dir():
+            print(f"  {name:12} {len(list(f._walk())):4} files  {f.root}")
+        else:
+            print(f"  {name:12}  missing  {f.root}")
+    if cfg.vault_host:
+        print(f"Vault host: {cfg.vault_host[0]}:{cfg.vault_host[1]} (set by hand)")
+    if cfg.vault:
+        how = "hosted here" if cfg.vault_mode == "host" else "network folder"
+        state = "ok" if cfg.vault.available() else "NOT REACHABLE"
+        print(f"Vault ({how}, {state}): {cfg.vault.root}")
+        if cfg.vault.available():
+            for g in cfg.vault.games():
+                print(f"  {g:12} {len(list(cfg.vault.folder(g)._walk())):4} files")
+    print("Syncing with:")
+    found = Discovery(cfg, DeviceStore(cfg), serving=False).probe(2.5)
+    peers = collect_peers(cfg, found)
+    if not peers:
+        print("  nothing found (is `serve` running on the other devices? see README for firewall tips)")
+    for peer in peers.values():
+        try:
+            info = peer.info()
+            where = f"{peer.host}:{peer.port}" if isinstance(peer, HttpPeer) else "folder"
+            kind = "vault" if info.get("vault") else "device"
+            print(f"  {info.get('device')} ({kind}, {where})  games: {', '.join(info.get('games', [])) or 'none yet'}")
+        except (PeerUnreachable, SyncError) as e:
+            print(f"  {peer.label}: {e}")
+
+
+def cmd_sync(args, home):
+    cfg = Config(home)
+    found = Discovery(cfg, DeviceStore(cfg), serving=False).probe(2.5)
+    peers = collect_peers(cfg, found, args.peer or [])
+    if not peers:
+        print("No other devices or vault found. Run `serve` on them, or use --peer ADDRESS.")
+        return 1
+    result = sync_all(cfg, list(peers.values()), args.dry_run)
+    if not result.reached:
+        print("Couldn't reach any other device or vault.")
+        return 1
+    if not args.dry_run:
+        print(f"Done: {result.pulled} received, {result.pushed} sent, "
+              f"{result.deleted_here + result.deleted_there} removed.")
+    if result.busy:
+        print(f"Some files were just written and were skipped; run sync again in {SETTLE_SECONDS}s.")
+    return 0
+
+
+def cmd_serve(args, home):
+    cfg = Config(home)
+    device = DeviceStore(cfg)
+    hosting = cfg.vault is not None and cfg.vault_mode == "host"
+    if hosting:
+        cfg.vault.create(f"{cfg.device_name} vault")
+    served = cfg.vault if hosting else device   # what other devices see when they connect here
+
+    try:
+        httpd = Server(cfg, served)
+    except OSError as e:
+        print(f"Can't listen on port {cfg.port} ({e}). Is savesync already running?", file=sys.stderr)
+        return 0  # exit cleanly so launchd doesn't keep restarting us
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    disc = Discovery(cfg, served, serving=True)
+    disc.rev = rev_of(served.fingerprint())
+    try:
+        disc.start()
+        disc.broadcast("probe")
+    except OSError as e:
+        log.warning("Auto-discovery is off (%s); only fixed peers and the vault folder will be used", e)
+        disc = None
+
+    log.info("savesync running as %r on port %d. Syncing: %s", cfg.device_name, cfg.port,
+             ", ".join(f"{n} ({f.root})" for n, f in sorted(cfg.games.items())))
+    if hosting:
+        log.info("Hosting the Save Vault at %s", cfg.vault.root)
+    if not cfg.games:
+        log.warning("No games picked yet. Run `savesync.py find` to choose some.")
+    for name, f in cfg.games.items():
+        if not f.root.is_dir():
+            log.warning("%s: folder doesn't exist yet: %s", name, f.root)
+
+    synced = {}          # peer key -> that peer's rev when we last synced with it
+    poll_backoff = {}    # peer key -> don't poll before this time
+    last_fp, last_full, last_announce, retry_at = None, 0.0, time.time(), None
+    vault_up = None
+    try:
+        while True:
+            now = time.time()
+            if cfg.vault and not hosting:
+                up = cfg.vault.available()
+                if up != vault_up:
+                    log.info("Vault %s %s", cfg.vault.root,
+                             "connected" if up else "not reachable (is the network drive connected?)")
+                    vault_up = up
+
+            peers = collect_peers(cfg, disc.current() if disc else [])
+            for k, p in peers.items():
+                if isinstance(p, HttpPeer) and p.rev is None and now >= poll_backoff.get(k, 0):
+                    p.timeout = 5
+                    try:
+                        p.rev = str(p.info().get("rev") or "") or None
+                    except (PeerUnreachable, SyncError):
+                        poll_backoff[k] = now + 60   # host is off; check again in a minute
+                    p.timeout = 30
+            synced = {k: v for k, v in synced.items() if k in peers}
+            fp = device.fingerprint()
+            full = (fp != last_fp or now - last_full > FULL_SYNC_EVERY
+                    or (retry_at is not None and now >= retry_at))
+            if full:
+                targets = list(peers.values())
+                last_full = now
+            else:  # only peers that are new or announced a change
+                targets = [p for k, p in peers.items()
+                           if k not in synced or (p.rev is not None and p.rev != synced[k])]
+
+            if targets:
+                log.debug("syncing with %s", ", ".join(p.label for p in targets))
+                result = sync_all(cfg, targets)
+                if result.changed():
+                    log.info("Sync done: %d received, %d sent, %d removed", result.pulled,
+                             result.pushed, result.deleted_here + result.deleted_there)
+                retry_at = time.time() + SETTLE_SECONDS + 1 if result.busy else None
+                for p in targets:
+                    synced[p.key] = p.rev
+            last_fp = device.fingerprint()
+
+            if disc:
+                rev = rev_of(served.fingerprint())
+                if rev != disc.rev or now - last_announce > ANNOUNCE_EVERY:
+                    disc.rev = rev
+                    disc.broadcast("announce")
+                    last_announce = now
+            time.sleep(POLL_EVERY)
+    except KeyboardInterrupt:
+        log.info("Stopped.")
+    return 0
+
+
+def install_script_copy(home: Path) -> Path:
+    """Copy this script into ~/.savesync so autostart doesn't depend on a USB stick."""
+    home.mkdir(parents=True, exist_ok=True)
+    src_dir = Path(__file__).resolve().parent
+    for name in ("savesync.py", "gamefinder.py", "savesync_app.py"):
+        src, dest = src_dir / name, home / name
+        if src.exists() and src.resolve() != dest.resolve():
+            shutil.copy2(src, dest)
+    return home / "savesync.py"
+
+
+def cmd_install_autostart(args, home):
+    Config(home)  # must be set up first
+    script = install_script_copy(home)
+    if sys.platform == "darwin":
+        import plistlib
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(plist_path, "wb") as f:
+            plistlib.dump({
+                "Label": LAUNCHD_LABEL,
+                "ProgramArguments": [sys.executable, str(script), "serve"],
+                "EnvironmentVariables": {"SAVESYNC_HOME": str(home)},
+                "RunAtLoad": True,
+                "KeepAlive": {"SuccessfulExit": False},
+                "ProcessType": "Background",
+                "StandardErrorPath": str(home / "launchd.log"),
+            }, f)
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", domain, str(plist_path)], capture_output=True)
+        time.sleep(1)
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist_path)], check=True)
+        print(f"savesync now starts at login and is running. Log: {home / 'savesync.log'}")
+    elif os.name == "nt":
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.exists():
+            pythonw = Path(sys.executable)
+        startup = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        startup.mkdir(parents=True, exist_ok=True)
+        (startup / "savesync.cmd").write_text(
+            "@echo off\r\nchcp 65001 >nul\r\n"
+            f'set "SAVESYNC_HOME={home}"\r\n'
+            f'start "" "{pythonw}" "{script}" serve\r\n', "utf-8")
+        stop_running_windows()  # so the new settings take effect
+        time.sleep(1)
+        env = dict(os.environ, SAVESYNC_HOME=str(home))
+        subprocess.Popen([str(pythonw), str(script), "serve"], env=env, close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)  # detached, own process group
+        print("savesync now starts when you sign in, and is running.")
+        print("If Windows Firewall asks, allow Python on PRIVATE networks.")
+        print(f"Log: {home / 'savesync.log'}")
+    elif shutil.which("systemctl"):
+        install_systemd(home, script)
+    else:
+        raise SyncError(f"Autostart isn't set up for this OS yet; add `{script} serve` to your startup apps.")
+
+
+def stop_running_windows():
+    """End a background `serve` started earlier (wmic is gone from Windows 11, so use PowerShell)."""
+    ps = ("Get-CimInstance Win32_Process -Filter 'Name like ''python%''' | "
+          "Where-Object { $_.CommandLine -like '*savesync.py*serve*' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        print("Couldn't stop the running copy; sign out and back in to restart it.")
+
+
+SYSTEMD_UNIT = Path.home() / ".config" / "systemd" / "user" / "savesync.service"
+
+
+def install_systemd(home: Path, script: Path):
+    """Linux (e.g. a Raspberry Pi): a systemd user service that also runs with nobody logged in."""
+    SYSTEMD_UNIT.parent.mkdir(parents=True, exist_ok=True)
+    SYSTEMD_UNIT.write_text(
+        "[Unit]\n"
+        "Description=savesync game save sync\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        f'Environment="SAVESYNC_HOME={home}"\n'
+        f'ExecStart="{sys.executable}" "{script}" serve\n'
+        "Restart=on-failure\n"
+        "RestartSec=10\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n", "utf-8")
+    for cmd in (["daemon-reload"], ["enable", "savesync.service"], ["restart", "savesync.service"]):
+        r = subprocess.run(["systemctl", "--user", *cmd], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SyncError(f"systemctl --user {' '.join(cmd)} failed: {r.stderr.strip()}")
+    user = os.environ.get("USER") or Path.home().name
+    if not Path(f"/var/lib/systemd/linger/{user}").exists():
+        subprocess.run(["loginctl", "enable-linger", user], capture_output=True)
+    print(f"savesync is running and starts at boot. Log: {home / 'savesync.log'}")
+    if not Path(f"/var/lib/systemd/linger/{user}").exists():
+        print(f"To keep it running when nobody is logged in, run:  sudo loginctl enable-linger {user}")
+
+
+def load_app():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import savesync_app
+    return savesync_app
+
+
+def cmd_install_shortcut(args, home):
+    Config(home)
+    for path in load_app().install_shortcut(home):
+        print(f"Created {path}")
+
+
+def cmd_uninstall_shortcut(args, home):
+    removed = load_app().uninstall_shortcut()
+    print("\n".join(f"Removed {p}" for p in removed) or "No shortcut found.")
+
+
+def cmd_uninstall_autostart(args, home):
+    if sys.platform == "darwin":
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(plist_path)], capture_output=True)
+        if plist_path.exists():
+            plist_path.unlink()
+        print("Autostart removed and savesync stopped.")
+    elif os.name == "nt":
+        cmd = Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "savesync.cmd"
+        if cmd.exists():
+            cmd.unlink()
+        stop_running_windows()
+        print("Autostart removed and savesync stopped.")
+    elif SYSTEMD_UNIT.exists():
+        subprocess.run(["systemctl", "--user", "disable", "--now", "savesync.service"], capture_output=True)
+        SYSTEMD_UNIT.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+        print("Autostart removed and savesync stopped.")
+    else:
+        print("Nothing to remove on this OS.")
+
+
+# --------------------------------------------------------------------------- main
+
+def setup_logging(home: Path, verbose: bool, to_file: bool):
+    log.setLevel(logging.DEBUG if verbose else logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S")
+    if sys.stderr is not None:  # pythonw has no console
+        h = logging.StreamHandler()
+        h.setFormatter(fmt)
+        log.addHandler(h)
+    if to_file:
+        home.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(home / "savesync.log", maxBytes=1_000_000,
+                                                  backupCount=3, encoding="utf-8")
+        fh.setFormatter(fmt)
+        log.addHandler(fh)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="savesync", description="Sync game saves between devices on your home network.")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="set up this device")
+    p.add_argument("--name", help="what to call this device (default: computer name)")
+    p.add_argument("--code", help="pairing code from your first device")
+    p.add_argument("--force", action="store_true", help="overwrite existing setup")
+    p.set_defaults(fn=cmd_init)
+
+    sub.add_parser("serve", help="run and sync continuously").set_defaults(fn=cmd_serve)
+
+    p = sub.add_parser("sync", help="sync once and exit")
+    p.add_argument("--dry-run", action="store_true", help="show what would change")
+    p.add_argument("--peer", action="append", help="also sync with HOST[:PORT]")
+    p.set_defaults(fn=cmd_sync)
+
+    sub.add_parser("status", help="show setup and visible devices").set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("find", help="search for a game on this device and sync its saves")
+    p.add_argument("term", nargs="?", help="part of the game's name")
+    p.add_argument("--list", action="store_true", help="only show what's found, don't add anything")
+    p.set_defaults(fn=cmd_find)
+
+    p = sub.add_parser("add-game", help="sync another save folder")
+    p.add_argument("name")
+    p.add_argument("path")
+    p.set_defaults(fn=cmd_add_game)
+
+    p = sub.add_parser("remove-game", help="stop syncing a save folder")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_remove_game)
+
+    p = sub.add_parser("add-peer", help="always sync with HOST[:PORT]")
+    p.add_argument("host")
+    p.set_defaults(fn=cmd_add_peer)
+
+    p = sub.add_parser("vault", help="host or use a shared Save Vault folder")
+    vsub = p.add_subparsers(dest="action", required=True)
+    vp = vsub.add_parser("host", help="keep the vault on this device (default ~/SaveVault)")
+    vp.add_argument("path", nargs="?")
+    vp.add_argument("--name", help="name other devices see")
+    vp.add_argument("--port", type=int, help=f"TCP port to listen on (default {HTTP_PORT})")
+    vp = vsub.add_parser("connect", help="always sync through the vault at HOST[:PORT]")
+    vp.add_argument("host", help="IP address or name, e.g. 192.168.1.20 or savepi.local")
+    vp = vsub.add_parser("use", help="use a vault on a network drive or NAS")
+    vp.add_argument("path")
+    vp.add_argument("--name", help="name for a newly created vault")
+    vsub.add_parser("off", help="stop hosting or using a vault")
+    p.set_defaults(fn=cmd_vault)
+
+    sub.add_parser("install-autostart", help="start at login").set_defaults(fn=cmd_install_autostart)
+    sub.add_parser("install-shortcut", help="add a savesync app icon (Applications / Desktop / Start menu)"
+                   ).set_defaults(fn=cmd_install_shortcut)
+    sub.add_parser("uninstall-shortcut", help="remove the app icon").set_defaults(fn=cmd_uninstall_shortcut)
+    sub.add_parser("uninstall-autostart", help="stop starting at login").set_defaults(fn=cmd_uninstall_autostart)
+
+    args = ap.parse_args(argv)
+    home = savesync_home()
+    setup_logging(home, args.verbose, to_file=args.cmd == "serve")
+    try:
+        return args.fn(args, home) or 0
+    except SyncError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

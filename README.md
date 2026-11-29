@@ -1,0 +1,252 @@
+# savesync: share game saves between your devices over home wifi
+
+A small Python tool (no extra installs) that keeps your game saves the same on
+every device. You pick games by name, it finds their save folders, and from then
+on any save you make reaches your other devices within about 30 seconds.
+
+- **Save Vault.** One device can keep a normal folder (`~/SaveVault`) holding the
+  newest copy of every save, one subfolder per game. Every device syncs through it,
+  and you can open it in Finder or Explorer to grab, add or delete saves by hand.
+- **Newest copy wins.** If you saved on the PC last, the Mac gets that version.
+- **Deletes follow too.** Delete an old save in one place and it's removed everywhere.
+- **Nothing is lost.** Before a file is overwritten or deleted, a copy goes to
+  `~/.savesync/backups/` (and `SaveVault/.savesync-backups/` for the vault).
+- **Private to your devices.** Devices only talk to others with the same pairing code,
+  and every request is signed with it. Saves aren't encrypted in transit, which is
+  fine on your own wifi but not on public networks.
+
+OpenMW saves only load if both devices have the same mod list. This USB stick
+setup takes care of that.
+
+## Setup
+
+You need Python 3.8 or newer on each device.
+- **Mac:** already installed if `python3 --version` works in Terminal; otherwise get it from python.org.
+- **Windows:** install from python.org (tick **"Add python.exe to PATH"**), or run `winget install Python.Python.3.13`.
+
+On Windows, type `python` wherever this guide says `python3`.
+
+### 1. First device
+
+```bash
+python3 savesync.py init
+```
+
+This prints a pairing code like `H8NB-86K6-ZK4U-M8CC` (keep it private), then asks
+which games to sync:
+
+```
+Search for a game (part of its name, Enter when done): openmw
+  1) OpenMW  [app]
+  2) OpenMW-Morrowind  [folder]
+Which game? [1-2, Enter = 1, q = skip]:
+Looking for OpenMW's saves...
+  1) ~/Library/Application Support/openmw/saves
+     6 files, 9.8 MB, last changed 30 minutes ago (folder named 'saves')
+Which folder holds the saves? [1-1, Enter = 1, q = skip]:
+Name for this game [openmw]:
+Added: 'openmw' syncs ~/Library/Application Support/openmw/saves
+```
+
+### 2. Choose where the Save Vault lives
+
+Pick the device that's on and connected most often, usually a desktop PC:
+
+```bash
+python3 savesync.py vault host
+```
+
+That creates `~/SaveVault` on that device. The other devices find it on their own.
+To browse the vault from your other computers too, share that folder:
+- **Mac:** System Settings > General > Sharing > File Sharing > (i) > add `SaveVault`.
+- **Windows:** right-click `SaveVault` > Properties > Sharing > Share.
+
+The vault is optional. Without one, devices sync directly with each other whenever
+both are on.
+
+On a **Windows PC** you can do all of the setup in one go: double-click
+**`setup-windows.bat`**. It pairs the PC, lets you search for games, offers to keep
+the vault there, opens Windows Firewall for savesync (click Yes on the prompt),
+warns you if the network is set to Public, starts savesync in the background and
+adds the savesync icon to the Desktop and Start menu.
+
+### 3. Every other device
+
+```bash
+python savesync.py init --code H8NB-86K6-ZK4U-M8CC
+```
+
+Devices on the same wifi find the vault host on their own. If they don't (some
+routers block it), or the host is somewhere else, set it by hand:
+
+```bash
+python3 savesync.py vault connect 192.168.1.20
+```
+
+The host's address can be an IP or a name such as `gamepc.local` or `savepi.local`, plus
+`:PORT` if you changed the port. `vault host` prints the exact command to use.
+
+Search for the same games. When it asks for a name, it lists the names your other
+devices already use. Pick the same name so they sync together.
+
+### 4. Start it on each device
+
+```bash
+python3 savesync.py install-autostart
+```
+
+From then on it runs in the background and starts at login.
+
+- **Windows:** if a Windows Firewall popup appears, allow Python on **Private networks**.
+- **Mac:** if a popup asks to let Python find devices on your local network, click **Allow**.
+
+Run `install-autostart` again whenever you change settings (add a game, set up a vault)
+to restart it.
+
+### 5. Add the savesync app icon
+
+```bash
+python3 savesync.py install-shortcut
+```
+
+- **Mac:** adds **savesync** to Applications (find it with Spotlight or Launchpad, or drag it to the Dock).
+- **Windows:** adds a savesync icon to the Desktop and the Start menu (`setup-windows.bat` does this for you).
+- **Linux / Raspberry Pi:** adds it to the applications menu.
+
+The app shows whether syncing is running, your games and when they last changed,
+the vault, and the other devices on your network. From there you can add games
+(search, pick, done), sync right now, set up or connect to a vault, copy your
+pairing code, and turn syncing on or off. Everything it does is also available
+from the commands below. On a computer that isn't set up yet, the app walks you
+through setup instead.
+
+### Check it's working
+
+Open the app, or run:
+
+```bash
+python3 savesync.py status
+```
+
+## How the game search works
+
+It doesn't contain a list of games or save paths. It:
+
+1. lists what's installed on this device: apps, Steam and Epic games, Windows'
+   installed programs, and folders in `~/Games`;
+2. for Steam games, reads Steam Cloud's own list of save files, which names the
+   exact save folder;
+3. otherwise looks in the places games usually write data (Application Support,
+   AppData, Documents, My Games, Saved Games, `~/.config`, the game's own folder) for
+   folders named after the game that look like saves (`Saves`, `SaveGames`, save files);
+4. shows the best matches with file count, size and when they last changed, so you
+   can see which one is really in use.
+
+If a game has never saved on this device it can't find anything yet. Play and save
+once, then search again. You can always add a folder by hand:
+`add-game NAME "/path/to/saves"`.
+
+## Everyday use
+
+Nothing to do. Play on the Mac, save, go to the PC, and the save is there.
+Play on one device at a time; if you save on both before they reconnect, the
+newest save wins and the other is kept in backups.
+
+The OpenMW save list only refreshes when you open the Load menu. If a save just
+arrived and you don't see it, back out of the menu and open it again.
+
+| Command | What it does |
+|---|---|
+| `find [NAME]` | Search for a game and start syncing its saves |
+| `find --list NAME` | Only show what the search finds |
+| `status` | Show games, the vault, and the other devices this one can see |
+| `sync` | Sync once right now (add `--dry-run` to only preview) |
+| `serve` | Run in the foreground and show what's happening (Ctrl+C to stop) |
+| `vault host [FOLDER]` | Keep the Save Vault on this device (default `~/SaveVault`) |
+| `vault host --port 50000` | Same, listening on a different port |
+| `vault connect HOST[:PORT]` | Always sync through the vault at that address |
+| `vault use FOLDER` | Use a vault on a NAS or network drive, e.g. `/Volumes/Saves` or `\\NAS\Saves` |
+| `vault off` | Stop hosting or using a vault |
+| `add-game NAME FOLDER` | Sync a folder by hand |
+| `remove-game NAME` | Stop syncing a game (its files are left alone) |
+| `add-peer 192.168.1.20` | Always try this address too, for networks that block auto-discovery |
+| `uninstall-autostart` | Stop starting at login |
+| `install-shortcut` / `uninstall-shortcut` | Add or remove the savesync app icon |
+
+Log file: `~/.savesync/savesync.log` (Windows: `C:\Users\<you>\.savesync\savesync.log`).
+
+### Vault on a NAS or network drive
+
+If you have a NAS or a router with a USB drive, the vault can live there instead
+and no device has to stay on. Make a shared folder, connect to it on each device
+(Mac: Finder > Go > Connect to Server, tick "Remember password", and add it to
+Login Items so it reconnects; Windows: map it as a drive), then on each device run:
+
+```bash
+python3 savesync.py vault use "/Volumes/Saves"
+```
+
+### Vault on a Raspberry Pi
+
+A Pi makes a good vault host: it's always on and uses very little power, and a Pi 3
+is plenty for save files. Use Raspberry Pi OS, which already has Python. Copy this
+folder to the Pi, then:
+
+```bash
+python3 savesync.py init --name savepi --code H8NB-86K6-ZK4U-M8CC
+python3 savesync.py vault host
+python3 savesync.py install-autostart
+```
+
+Press Enter when it asks for games; the Pi doesn't play any. `install-autostart` sets
+up a systemd service that starts at boot, even when nobody is logged in. If it prints
+a `sudo loginctl enable-linger` command, run that once. Give the Pi a fixed address in
+your router, or use its name (`savepi.local`), and run `vault connect savepi.local` on
+any device that doesn't find it automatically.
+
+**Moving the vault** (e.g. from the PC to the Pi): stop savesync on the old host, copy
+its whole `SaveVault` folder to the new host, including the hidden
+`.savesync-vault.json`, run `vault host <that folder>` there, and run `vault off` on
+the old host. The vault keeps its identity, so nothing is re-synced or lost. (If you
+start with an empty vault instead, the devices just fill it up again.)
+
+## Sharing savesync with other people
+
+Nothing in savesync is tied to this setup. There are no built-in game paths,
+addresses or names, so you can give the `savesync` folder to anyone:
+
+- Each household runs `init` once and gets its own pairing code. Devices only ever
+  talk to devices with the same code, so several households can use savesync on one
+  network without seeing each other's saves.
+- Each household picks its own vault host: any always-on computer or Pi, with
+  `vault host`, then `vault connect <address>` wherever discovery doesn't reach.
+
+savesync is made for home networks. Saves are signed but **not encrypted**, so don't
+open its port to the internet. To reach a vault from outside the house, put the
+devices on a private VPN such as Tailscale or WireGuard, then use the host's VPN
+address with `vault connect`.
+
+## Troubleshooting
+
+- **`status` shows nothing.** Make sure `serve` is running on the other device and
+  both are on the same wifi. Some routers block discovery ("AP/client isolation",
+  common on guest networks). If so, use `add-peer <other device's IP>`; `status` shows
+  each device's IP.
+- **"rejected us".** The pairing codes don't match, or a device's clock is more than 5
+  minutes off. Turn on automatic date and time.
+- **A game syncs on one device but not the other.** Check that both use the same game
+  name (`status` lists them).
+- **Restore an old save.** Copy it back from `~/.savesync/backups/<game>/<date-time>/`.
+
+## Later: 3DS and Vita
+
+Those consoles can't run Python, but homebrew FTP servers (ftpd on 3DS, VitaShell
+on Vita) give access to their SD cards. The sync code works with any device that can
+list, read, write and delete files, so adding them means writing an FTP device type
+alongside the current ones (`HttpPeer`, `LocalPeer` in `savesync.py`). The vault host
+would be the natural device to fetch from the consoles whenever they're on the network.
+
+## Network details
+
+- TCP port 47821 for file transfer, UDP port 47820 for discovery.
+- Config and sync history: `~/.savesync/` (set `SAVESYNC_HOME` to use another folder).
