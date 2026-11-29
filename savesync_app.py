@@ -539,6 +539,31 @@ class Sounds:
         self.player = None
         if not IS_WIN and not IS_MAC:
             self.player = shutil.which("paplay") or shutil.which("aplay")
+        # macOS: play through AudioToolbox's system sounds (a few ms, no process). afplay
+        # is the fallback, but it adds most of a second before each sound and piles up.
+        self.mac_ids = {}
+        if IS_MAC:
+            try:
+                self._mac_setup()
+            except (OSError, AttributeError, ValueError):
+                self.mac_ids = {}
+
+    def _mac_setup(self):
+        import ctypes
+        at = ctypes.CDLL("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+        cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                                               ctypes.c_long, ctypes.c_bool]
+        at.AudioServicesCreateSystemSoundID.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        at.AudioServicesPlaySystemSound.argtypes = [ctypes.c_uint32]
+        for name, path in self.paths.items():       # the user's own sound, if any, is already in paths
+            b = os.fsencode(str(path))
+            url = cf.CFURLCreateFromFileSystemRepresentation(None, b, len(b), False)
+            sid = ctypes.c_uint32()
+            if url and at.AudioServicesCreateSystemSoundID(url, ctypes.byref(sid)) == 0:
+                self.mac_ids[name] = sid.value
+        self._mac_play = at.AudioServicesPlaySystemSound
 
     def set_on(self, on: bool):
         self.on = on
@@ -567,6 +592,8 @@ class Sounds:
             elif IS_WIN:
                 import winsound
                 winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            elif IS_MAC and name in self.mac_ids:
+                self._mac_play(self.mac_ids[name])
             elif IS_MAC:
                 subprocess.Popen(["afplay", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             elif self.player:
