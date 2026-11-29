@@ -894,7 +894,7 @@ class GloveList:
         ttk = app.ttk
         self.app = app
         self.frame = app.bordered(parent)
-        self.frame.pack(fill="x", pady=(8, 0))
+        self.frame.pack_target.pack(fill="x", pady=(8, 0))   # the outer border frame, not the content
         cols = [c[0] for c in columns] if columns else ["text"]
         self.tree = ttk.Treeview(self.frame, columns=cols, show="tree headings" if columns else "tree",
                                  height=height, selectmode="browse")
@@ -906,7 +906,7 @@ class GloveList:
             self.tree.heading("#0", text="")
             for key, title, width in columns:
                 self.tree.heading(key, text=title, anchor="w")
-                self.tree.column(key, width=width, minwidth=50, anchor="w", stretch=key in ("folder", "games", "text"))
+                self.tree.column(key, width=width, minwidth=50, anchor="w", stretch=key in ("folder", "games", "text", "details"))
         else:
             self.tree.column("text", anchor="w", stretch=True)
         self.tree.tag_configure("muted", foreground=PAL["muted"])
@@ -1275,7 +1275,8 @@ class App:
         # Games
         inner, row = self.card(page, "  Games being synced", icon=self.sprite("pad.png", SPRITE_PAD))
         self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
-        self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
+        self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=(8, 0))
+        self.btn(row, "Runs…", self.show_runs).pack(side="left", padx=8)
         self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
         self.games = GloveList(self, inner, 3, (("game", "Game", 150), ("folder", "Save folder", 400),
                                                 ("files", "Saves", 60), ("changed", "Last changed", 130)))
@@ -1606,6 +1607,14 @@ class App:
                     "Done: your other devices can reach this PC now." if ok else
                     "Windows didn't allow it (the prompt was cancelled?). Try again any time.")))
 
+    def show_runs(self):
+        name = self.selected_game()
+        if not name:
+            return self.log_line("Pick a game in the list first.")
+        if name == self.config().openmw_game:
+            return self.log_line(f"{name} holds mods, not saves. Pick the game whose saves you want to see.")
+        RunsDialog(self, name)
+
     def open_game_folder(self):
         name = self.selected_game()
         if not name:
@@ -1692,6 +1701,70 @@ class Dialog:
 
     def done(self):
         self.app.paint_windows()
+
+
+def _when(t):
+    import time as _t
+    from datetime import datetime
+    d = datetime.fromtimestamp(t)
+    if _t.time() - t < 86400 and d.date() == datetime.now().date():
+        return d.strftime("today %H:%M")
+    return d.strftime("%Y-%m-%d %H:%M")
+
+
+class RunsDialog(Dialog):
+    """The playthroughs (characters) found in one game's saves, and the saves in each."""
+
+    def __init__(self, app: App, game):
+        super().__init__(app, f"Runs: {game}", "Each character or playthrough found in this game's saves.",
+                         "900x720")
+        self.game, self.runs = game, []
+        inner, _ = app.card(self.page, "Runs")
+        self.run_list = GloveList(app, inner, 4, (("run", "Character", 150), ("details", "Details", 420),
+                                                  ("files", "Saves", 60), ("changed", "Last played", 130)))
+        self.run_list.on_select = self.pick
+        self.note = self.label(inner, "Reading the saves…", fg=PAL["muted"], pady=(6, 0))
+        inner, _ = app.card(self.page, "Saves in this run", expand=True)
+        self.save_list = GloveList(app, inner, 8, (("file", "File", 260), ("details", "Title / place", 330),
+                                                   ("changed", "Saved", 130)))
+        app.btn(self.buttons, "Done", self.win.destroy, "primary", app.f_bold).pack(side="right")
+        app.btn(self.buttons, "Open save folder", app.open_game_folder).pack(side="right", padx=8)
+        self.done()
+        app.bg(lambda: ss.game_runs(app.config(), game), self.show,
+               lambda e: self.note.configure(text=f"Couldn't read the saves: {e}"))
+
+    def show(self, result):
+        if not self.win.winfo_exists():
+            return
+        self.runs, others = result
+        self.run_list.clear()
+        names = [r.name.casefold() for r in self.runs]
+        for i, r in enumerate(self.runs):
+            label = r.name
+            if names.count(r.name.casefold()) > 1 and r.folder and r.folder.casefold() != r.name.casefold():
+                label += f" ({r.folder})"
+            self.run_list.add("", iid=str(i), values=(label, r.details(), len(r.saves), _when(r.latest.mtime)))
+        same = len(names) - len(set(names))
+        bits = [f"{len(self.runs)} run{'s' if len(self.runs) != 1 else ''} found." if self.runs else "No saves yet."]
+        if same:
+            bits.append("Some runs share a name; their class, race or save folder tells them apart.")
+        if others:
+            bits.append(f"{others} other file{'s' if others != 1 else ''} in the folder "
+                        f"{'are' if others != 1 else 'is'}n't a save.")
+        self.note.configure(text=" ".join(bits))
+        if self.runs:
+            self.run_list.select(0)
+
+    def pick(self):
+        i = self.run_list.current()
+        self.save_list.clear()
+        if i is None or i >= len(self.runs):
+            return
+        for s in sorted(self.runs[i].saves, key=lambda s: s.mtime, reverse=True):
+            what = " · ".join(b for b in (s.desc, s.place) if b)
+            if s.desc and s.place and s.desc.endswith(s.place):
+                what = s.desc
+            self.save_list.add("", values=(s.rel.rsplit("/", 1)[-1], what, _when(s.mtime)))
 
 
 class AddDeviceDialog(Dialog):

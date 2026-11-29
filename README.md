@@ -168,6 +168,7 @@ arrived and you don't see it, back out of the menu and open it again.
 | `find [NAME]` | Search for a game and start syncing its saves |
 | `find --list NAME` | Only show what the search finds |
 | `status` | Show games, the vault, and the other devices this one can see |
+| `runs [GAME]` | List each game's runs (characters / playthroughs), see [Runs](#runs) |
 | `sync` | Sync once right now (add `--dry-run` to only preview) |
 | `serve` | Run in the foreground and show what's happening (Ctrl+C to stop) |
 | `vault host [FOLDER]` | Keep the Save Vault on this device (default `~/SaveVault`) |
@@ -218,6 +219,27 @@ its whole `SaveVault` folder to the new host, including the hidden
 `.savesync-vault.json`, run `vault host <that folder>` there, and run `vault off` on
 the old host. The vault keeps its identity, so nothing is re-synced or lost. (If you
 start with an empty vault instead, the devices just fill it up again.)
+
+## Runs
+
+Pick a game and click **Runs…** to see its playthroughs: each character, with
+class or race, level, where the newest save is, the in-game day, how many saves it
+has and when it was last played. Pick a run to see its saves. On the command line:
+`python3 savesync.py runs`.
+
+savesync reads this from the saves themselves, recognizing the file format rather
+than the game:
+
+- **TES3 saves** (OpenMW `.omwsave`, Morrowind `.ess`): name, class, level, place, day.
+- **Creation engine saves** (Skyrim, Fallout 4): name, race, level, place, plus the
+  character id in the file name.
+- **Anything else**: one run per character folder (`Marie_123456789/`), or by file name
+  with slot numbers, dates and words like "autosave" removed (`Rex_2024-05-01.sav` and
+  `Rex_autosave.sav` are both "Rex").
+
+Saves of the same name and class (or race) in the same folder count as one run, so
+two characters both named "Blue" are told apart when their class differs, but not when
+everything matches. This only shows what's there; every save still syncs.
 
 ## OpenMW mods
 

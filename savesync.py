@@ -61,6 +61,7 @@ from pathlib import Path
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import openmw_mods  # noqa: E402  (OpenMW mod list sync; lives next to this file)
+import runs  # noqa: E402  (tells playthroughs apart in a save folder)
 
 VERSION = 3                # every device must run the same major version
 HTTP_PORT = 47821          # TCP: file transfer
@@ -2073,6 +2074,29 @@ def cmd_vault(args, home):
     restart_hint()
 
 
+def game_runs(cfg, name):
+    """The runs (playthroughs) in a synced game's folder: (runs, other files). Empty for the mods."""
+    f = cfg.games[name]
+    if name == cfg.openmw_game or not f.root.is_dir():
+        return [], 0
+    return runs.find_runs(f.root, f._walk())
+
+
+def cmd_runs(args, home):
+    cfg = Config(home)
+    names = [args.game] if args.game else sorted(cfg.games)
+    for name in names:
+        if name not in cfg.games:
+            raise SyncError(f"No game called {name!r}. Games: {', '.join(sorted(cfg.games)) or 'none'}")
+        if name == cfg.openmw_game:
+            continue
+        f = cfg.games[name]
+        print(f"{name}  ({f.root})")
+        lines = runs.describe(f.root, f._walk())
+        for line in lines or ["no saves yet"]:
+            print("  " + line)
+
+
 def cmd_status(args, home):
     cfg = Config(home)
     print(f"Device:       {cfg.device_name}")
@@ -2461,6 +2485,10 @@ def main(argv=None):
     p.set_defaults(fn=cmd_sync)
 
     sub.add_parser("status", help="show setup and visible devices").set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("runs", help="list each game's playthroughs (characters) found in its saves")
+    p.add_argument("game", nargs="?", help="only this game")
+    p.set_defaults(fn=cmd_runs)
 
     p = sub.add_parser("find", help="search for a game on this device and sync its saves")
     p.add_argument("term", nargs="?", help="part of the game's name")
