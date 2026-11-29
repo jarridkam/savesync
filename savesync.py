@@ -117,6 +117,21 @@ class PeerUnreachable(Exception):
     """The other device stopped answering (or doesn't trust us); stop syncing with it."""
 
 
+class PeerBusy(PeerUnreachable):
+    """The other device is still scanning a folder; ask again in a while."""
+
+
+class Scanning(Exception):
+    """A folder's first scan (hashing every file) is running in the background."""
+
+    def __init__(self, done, total):
+        super().__init__(f"scanning: {done:,} of {total:,} files")
+        self.done, self.total = done, total
+
+
+SLOW_SCAN_BYTES = 64 * 1024 * 1024   # more unhashed data than this: scan in the background
+
+
 # --------------------------------------------------------------------------- helpers
 
 def sha256_hex(data: bytes) -> str:
@@ -347,6 +362,8 @@ class Folder:
         self._hashes = None
         self._dirty = False
         self._scan_lock = threading.Lock()   # one scan at a time; others then reuse its hashes
+        self.progress = None                 # (files hashed, files total) while a first scan runs
+        self._fp = (0.0, None)               # (when, fingerprint): stat-walking 68k files isn't free
 
     # Hashing a big folder (several GB of mods) takes minutes, so hashes are kept on disk,
     # keyed by path, size and modification time, and only changed files are read again.
@@ -426,7 +443,11 @@ class Folder:
                 yield Path(full).relative_to(self.root).as_posix(), full, st
 
     def fingerprint(self):
-        return tuple((rel, st.st_size, st.st_mtime_ns) for rel, _, st in self._walk())
+        when, fp = self._fp
+        if fp is None or time.time() - when > 3:
+            fp = tuple((rel, st.st_size, st.st_mtime_ns) for rel, _, st in self._walk())
+            self._fp = (time.time(), fp)
+        return fp
 
     def _entry(self, rel, full, st):
         self._load_hashes()
@@ -443,21 +464,60 @@ class Folder:
             "busy": abs(time.time() - st.st_mtime) < SETTLE_SECONDS,
         }
 
-    def scan(self) -> dict:
-        with self._scan_lock:
-            return self._scan()
+    def scan(self, wait=True) -> dict:
+        """Every file with its hash. With wait=False (answering another device) a long first
+        scan is started in the background instead and `Scanning` says how far it is, so the
+        other side gets an answer right away rather than a hung connection."""
+        if wait:
+            with self._scan_lock:
+                return self._scan()
+        if not self._scan_lock.acquire(blocking=False):
+            raise Scanning(*(self.progress or (0, 0)))
+        try:
+            items = list(self._walk())
+            self._load_hashes()
+            pending = sum(st.st_size for rel, _, st in items
+                          if (rel, st.st_size, st.st_mtime_ns) not in self._hashes)
+            if pending <= SLOW_SCAN_BYTES:
+                return self._scan(items)
+            self.progress = (0, len(items))
+        finally:
+            self._scan_lock.release()
+        threading.Thread(target=self._scan_in_background, args=(items,), daemon=True).start()
+        raise Scanning(0, len(items))
 
-    def _scan(self) -> dict:
+    def _scan_in_background(self, items):
+        try:
+            with self._scan_lock:
+                self._scan(items)
+        except Exception as e:  # noqa: BLE001 - keep serving
+            self.progress = None
+            log.warning("%s: background scan failed: %s", self.game, e)
+
+    def _scan(self, items=None) -> dict:
         out, keep, last_save = {}, {}, time.time()
-        for rel, full, st in self._walk():
+        items = list(self._walk()) if items is None else items
+        started, last_said, hashed_before = time.time(), 0.0, self._dirty
+        total = len(items)
+        for i, (rel, full, st) in enumerate(items):
             try:
                 out[rel] = self._entry(rel, full, st)
             except OSError:
                 continue
             keep[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": out[rel]["sha256"]}
-            if self._dirty and time.time() - last_save > 30:   # long first scan: save as we go
+            now = time.time()
+            if now - started > 5 and self._dirty:       # a slow first scan: say how far it is
+                self.progress = (i + 1, total)
+                if now - last_said > 30:
+                    log.info("%s: first scan %d%% (%s of %s files)", self.game, 100 * (i + 1) // max(1, total),
+                             f"{i + 1:,}", f"{total:,}")
+                    last_said = now
+            if self._dirty and now - last_save > 30:   # long first scan: save as we go
                 self._save_hashes(dict(keep, **self._cached_rest(keep)))
-                self._dirty, last_save = True, time.time()
+                self._dirty, last_save = True, now
+        if self.progress:
+            log.info("%s: first scan done (%s files)", self.game, f"{total:,}")
+        self.progress = None
         self._save_hashes(keep)
         return out
 
@@ -818,7 +878,11 @@ def dispatch(store, method, path, q, body, sender):
     if folder is None:
         return 404, {"error": "unknown game"}, {}
     if method == "GET" and path == "/v1/manifest":
-        return 200, {"files": folder.scan(), "scope": folder.scope()}, {}
+        try:
+            files = folder.scan(wait=False)
+        except Scanning as s:
+            return 503, {"error": "scanning", "done": s.done, "total": s.total}, {"Retry-After": "30"}
+        return 200, {"files": files, "scope": folder.scope()}, {}
     rel = q.get("path", "")
     where = "vault" if store.is_vault else folder.game
 
@@ -943,9 +1007,14 @@ class HttpPeer:
         data = seal(self.cfg.enc_key, "resp" + resp_nonce, data)
         if resp.status >= 400:
             try:
-                message = json.loads(data).get("error", "")
+                err = json.loads(data)
+                message = err.get("error", "")
             except ValueError:
-                message = data[:200].decode("utf-8", "replace")
+                err, message = {}, data[:200].decode("utf-8", "replace")
+            if resp.status == 503 and message == "scanning":
+                done, total = int(err.get("done", 0)), int(err.get("total", 0))
+                raise PeerBusy(f"{self.label} is still scanning {params.get('game', 'a folder')} for the first "
+                               f"time ({done:,} of {total:,} files); will try again later")
             raise PeerRefused(resp.status, message)
         return resp, data
 
@@ -1287,7 +1356,12 @@ def sync_all(cfg: Config, peers, dry_run=False) -> Result:
                     log.info("%s has no games in common with this device", peer.label)
             state = load_state(cfg, peer_id)
             for game in shared:
-                state[game] = sync_game(cfg.games[game], peer, state.get(game, {}), result, dry_run)
+                try:
+                    state[game] = sync_game(cfg.games[game], peer, state.get(game, {}), result, dry_run)
+                except PeerBusy as e:      # that folder isn't ready over there yet; the others may be
+                    log.info("%s", e)
+                    result.busy = True
+                    continue
                 if not dry_run:
                     save_state(cfg, peer_id, state)
         except PeerUnreachable as e:
@@ -1681,7 +1755,28 @@ def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mo
     others = [e["path"] for e in mine["data"] if "path" in e]
     if others:
         out.append("Not synced (outside the mods folder): " + "; ".join(others))
+    n_files, n_bytes = folder_size(root)
+    if n_bytes > SLOW_SCAN_BYTES:
+        out.append(f"The first scan of {n_files:,} files ({n_bytes / 1e9:.1f} GB) runs in the background and "
+                   f"can take a few minutes; mods start syncing when it's done (progress shows in the log "
+                   f"and the app's Activity panel).")
     return out
+
+
+def folder_size(root: Path):
+    """(files, bytes) under `root`, quickly (no hashing)."""
+    n = total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not ignored(d)]
+        for fn in filenames:
+            if ignored(fn):
+                continue
+            try:
+                total += os.stat(os.path.join(dirpath, fn)).st_size
+                n += 1
+            except OSError:
+                pass
+    return n, total
 
 
 def cmd_openmw_mods(args, home):

@@ -322,6 +322,10 @@ after updating one device, update them all (copy the new files over and run
   address. Normally that means a router or VPN is set up unusually; see [Security](#security).
 - **A game syncs on one device but not the other.** Check that both use the same game
   name (`status` lists them).
+- **"is still scanning … for the first time".** The other device is hashing a big folder
+  (a mods folder can be several GB) for the first time. It answers right away with how far
+  it is, and syncing starts on its own when the scan is done. The hashes are kept in
+  `~/.savesync/hashes/`, so this only happens once per folder.
 - **Restore an old save.** Copy it back from `~/.savesync/backups/<game>/<date-time>/`.
 
 ## Later: 3DS and Vita
