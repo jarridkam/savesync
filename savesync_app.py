@@ -1082,8 +1082,12 @@ class App:
         inner, row = self.card(page, "  Other devices", icon=self.sprite("crt.png", SPRITE_CRT))
         self.btn(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
+        # Only shown when Windows Firewall would stop other devices from reaching this PC.
+        self.fw_btn = self.btn(row, "Let devices connect…", self.fix_firewall, "danger")
         self.devices_note = tk.Label(row, text="", bg=PAL["win_mid"], fg=PAL["muted"], font=self.f_small)
         self.devices_note.pack(side="left", padx=4)
+        if IS_WIN:
+            self.bg(ss.windows_firewall_ok, self.show_firewall, lambda e: None)
         self.devices = GloveList(self, inner, 2, (("name", "Name", 170), ("kind", "Type", 80),
                                                   ("addr", "Address", 180), ("games", "Games", 300)))
 
@@ -1365,6 +1369,28 @@ class App:
             ss.Config.write(self.home, cfg.raw)
             self.log_line(f"Stopped syncing {name}.")
         self.after_change()
+
+    def show_firewall(self, ok):
+        if not self.fw_btn.canvas.winfo_exists():
+            return
+        if ok is False:
+            self.fw_btn.pack(side="left", padx=(0, 8), before=self.devices_note)
+            self.log_line("Windows Firewall stops your other devices from reaching this PC. "
+                          "Click “Let devices connect…” to allow it.")
+        elif ok:
+            self.fw_btn.canvas.pack_forget()
+
+    def fix_firewall(self):
+        from tkinter import messagebox
+        if not messagebox.askokcancel("savesync", "Windows will ask for permission next. Click Yes to let "
+                                                  "your other devices on your home network reach savesync "
+                                                  "on this PC.", parent=self.root):
+            return
+        self.log_line("Waiting for Windows…")
+        self.bg(ss.open_windows_firewall,
+                lambda ok: (self.show_firewall(ok), self.log_line(
+                    "Done: your other devices can reach this PC now." if ok else
+                    "Windows didn't allow it (the prompt was cancelled?). Try again any time.")))
 
     def openmw_mods(self):
         """Turn on OpenMW mod sync, or show how it's doing."""

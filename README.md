@@ -104,6 +104,8 @@ python3 savesync.py install-autostart
 From then on it runs in the background and starts at login.
 
 - **Windows:** if a Windows Firewall popup appears, allow Python on **Private networks**.
+  If you missed it, the app shows a **Let devices connect…** button under Other devices:
+  click it and say Yes to Windows.
 - **Mac:** if a popup asks to let Python find devices on your local network, click **Allow**.
 
 Run `install-autostart` again whenever you change settings (add a game, set up a vault)

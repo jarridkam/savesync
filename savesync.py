@@ -344,7 +344,40 @@ class Folder:
         self.root = root
         self.cfg = cfg
         self.backup_root = backup_root
+        self._hashes = None
+        self._dirty = False
+        self._scan_lock = threading.Lock()   # one scan at a time; others then reuse its hashes
+
+    # Hashing a big folder (several GB of mods) takes minutes, so hashes are kept on disk,
+    # keyed by path, size and modification time, and only changed files are read again.
+    def _cache_path(self) -> Path:
+        tag = hashlib.sha256(os.path.normcase(str(self.root)).encode()).hexdigest()[:16]
+        return self.cfg.home / "hashes" / f"{self.game}-{tag}.json"
+
+    def _load_hashes(self):
+        if self._hashes is not None:
+            return
         self._hashes = {}
+        try:
+            data = json.loads(self._cache_path().read_text("utf-8"))
+            for rel, (size, mtime_ns, digest) in data.items():
+                self._hashes[(rel, int(size), int(mtime_ns))] = str(digest)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_hashes(self, entries):
+        if not self._dirty:
+            return
+        self._dirty = False
+        path = self._cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps({rel: [e["size"], e["mtime_ns"], e["sha256"]]
+                                       for rel, e in entries.items()}), "utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            log.debug("couldn't save hash cache: %s", e)
 
     def scope(self):
         """None = sync the whole folder. Otherwise a list of the only paths in it that sync
@@ -396,15 +429,13 @@ class Folder:
         return tuple((rel, st.st_size, st.st_mtime_ns) for rel, _, st in self._walk())
 
     def _entry(self, rel, full, st):
+        self._load_hashes()
         key = (rel, st.st_size, st.st_mtime_ns)
         digest = self._hashes.get(key)
         if digest is None:
-            h = hashlib.sha256()
-            with open(full, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
+            digest = file_sha256(full)
             self._hashes[key] = digest
+            self._dirty = True
         return {
             "size": st.st_size,
             "mtime": st.st_mtime,
@@ -413,13 +444,27 @@ class Folder:
         }
 
     def scan(self) -> dict:
-        out = {}
+        with self._scan_lock:
+            return self._scan()
+
+    def _scan(self) -> dict:
+        out, keep, last_save = {}, {}, time.time()
         for rel, full, st in self._walk():
             try:
                 out[rel] = self._entry(rel, full, st)
             except OSError:
                 continue
+            keep[rel] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": out[rel]["sha256"]}
+            if self._dirty and time.time() - last_save > 30:   # long first scan: save as we go
+                self._save_hashes(dict(keep, **self._cached_rest(keep)))
+                self._dirty, last_save = True, time.time()
+        self._save_hashes(keep)
         return out
+
+    def _cached_rest(self, seen):
+        """Cache entries not reached yet in this scan (kept when saving part way through)."""
+        return {rel: {"size": k_size, "mtime_ns": k_mt, "sha256": d}
+                for (rel, k_size, k_mt), d in self._hashes.items() if rel not in seen}
 
     def resolve(self, rel: str) -> Path:
         parts = rel.split("/")
@@ -1973,6 +2018,49 @@ def start_background(home: Path):
                          creationflags=0x00000008 | 0x00000200)  # detached, own process group
     else:
         subprocess.run(["systemctl", "--user", "start", "savesync.service"], capture_output=True)
+
+
+def _pythonw() -> Path:
+    p = Path(sys.executable).with_name("pythonw.exe")
+    return p if p.exists() else Path(sys.executable)
+
+
+def windows_firewall_ok():
+    """Can other devices reach savesync through Windows Firewall? True, False, or None if
+    it can't tell. Either our own rule or the one Windows adds when you allow Python counts."""
+    if os.name != "nt":
+        return True
+    exe = str(_pythonw()).replace("'", "''")
+    ps = ("$exe = '" + exe + "'; "
+          "$ok = Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | "
+          "Where-Object { $_.DisplayName -eq 'savesync' -or (($_ | Get-NetFirewallApplicationFilter).Program "
+          "-ieq $exe) } | Where-Object { $_.Profile -match 'Private|Any' }; "
+          "if ($ok) { 'yes' } else { 'no' }")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.strip().lower()
+    return True if out.endswith("yes") else False if out.endswith("no") else None
+
+
+def open_windows_firewall() -> bool:
+    """Ask Windows (one admin prompt) to let other devices on private networks reach savesync."""
+    exe = str(_pythonw())
+    rules = (f'netsh advfirewall firewall delete rule name=savesync >nul & '
+             f'netsh advfirewall firewall add rule name=savesync dir=in action=allow protocol=TCP '
+             f'localport={HTTP_PORT} profile=private,domain program="{exe}" & '
+             f'netsh advfirewall firewall add rule name=savesync dir=in action=allow protocol=UDP '
+             f'localport={DISCOVERY_PORT} profile=private,domain program="{exe}"')
+    ps = ("try { Start-Process cmd -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '/c "
+          + rules.replace("'", "''") + "'; 'done' } catch { 'cancelled' }")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                       capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return windows_firewall_ok() is True
 
 
 def stop_running_windows():
