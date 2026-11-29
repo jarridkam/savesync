@@ -978,12 +978,22 @@ class App:
                     if cls == "Frame":
                         stack.extend(w.winfo_children())
 
-    def sprite(self, rows, scale=2):
-        """A pixel-art icon as a PhotoImage (kept alive on the app, as Tk needs)."""
-        key = (id(rows), scale)
-        if key not in self._sprites:
-            self._sprites[key] = self.tk.PhotoImage(data=base64.b64encode(sprite_png(rows, scale)))
-        return self._sprites[key]
+    def sprite(self, name, fallback, scale=2):
+        """A card icon: the pixel-art PNG `name` next to the scripts (or in ~/.savesync),
+        or the drawn `fallback` sprite if it's missing. Kept alive on the app, as Tk needs."""
+        if name not in self._sprites:
+            img = None
+            for p in (HERE / name, ss.savesync_home() / name):
+                if p.exists():
+                    try:
+                        img = self.tk.PhotoImage(file=str(p))
+                        break
+                    except self.tk.TclError:
+                        pass
+            if img is None:
+                img = self.tk.PhotoImage(data=base64.b64encode(sprite_png(fallback, scale)))
+            self._sprites[name] = img
+        return self._sprites[name]
 
     def btn(self, parent, text, cmd, kind="secondary", font=None, small=False):
         return Button(parent, text, cmd, kind, font, small=small, glove=self.glove)
@@ -1055,7 +1065,7 @@ class App:
         self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
         # Games
-        inner, row = self.card(page, "  Games being synced", icon=self.sprite(SPRITE_PAD))
+        inner, row = self.card(page, "  Games being synced", icon=self.sprite("pad.png", SPRITE_PAD))
         self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
         self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
@@ -1067,7 +1077,7 @@ class App:
         self.vault_text = self.note(inner, "", PAL["text"])
 
         # Devices
-        inner, row = self.card(page, "  Other devices", icon=self.sprite(SPRITE_CRT))
+        inner, row = self.card(page, "  Other devices", icon=self.sprite("crt.png", SPRITE_CRT))
         self.btn(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
         self.btn(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
         self.devices_note = tk.Label(row, text="", bg=PAL["win_mid"], fg=PAL["muted"], font=self.f_small)

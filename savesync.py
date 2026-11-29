@@ -1566,7 +1566,8 @@ def install_script_copy(home: Path) -> Path:
     """Copy this script into ~/.savesync so autostart doesn't depend on a USB stick."""
     home.mkdir(parents=True, exist_ok=True)
     src_dir = Path(__file__).resolve().parent
-    for name in ("savesync.py", "gamefinder.py", "savesync_app.py", "icon.png", "glove.png"):
+    for name in ("savesync.py", "gamefinder.py", "savesync_app.py", "icon.png", "glove.png",
+                 "pad.png", "crt.png"):
         src, dest = src_dir / name, home / name
         if src.exists() and src.resolve() != dest.resolve():
             shutil.copy2(src, dest)
