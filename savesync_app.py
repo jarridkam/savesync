@@ -295,7 +295,8 @@ def ico_bytes() -> bytes:
     return header + dirs + b"".join(pngs)
 
 
-# --- the pointing glove (glove.png): row selector as-is, rotated to point up as the mouse pointer
+# --- the pointing glove (glove.png): shown next to the selected row and on hovered buttons.
+# (A version rotated to point up is also written out, for anyone who wants it as a mouse pointer.)
 
 def glove_source():
     for p in (HERE / "glove.png", ss.savesync_home() / "glove.png"):
@@ -489,7 +490,7 @@ def uninstall_shortcut():
 # =========================================================================== window
 # Styled after a certain 1997 RPG's menus: dark-blue-to-black gradient windows
 # with a light double border, white text with a drop shadow, and a white glove
-# that points at whatever is selected (and is the mouse pointer, finger up). Everything is
+# that points at whatever is selected. The mouse pointer stays the normal one. Everything is
 # drawn with explicit colours so it looks the same on Mac, Windows and Linux.
 
 PAL = {
@@ -730,10 +731,9 @@ class App:
         except tk.TclError:
             pass
 
-        # the glove: next to selected rows, on hovered buttons, and as the mouse pointer
+        # the glove: next to the selected row, and on the button under the mouse
         selector = self.home / "glove-selector.png"
-        pointer = self.home / ("glove-pointer.cur" if IS_WIN else "glove-pointer.png")
-        if not selector.exists() or not pointer.exists():
+        if not selector.exists():
             try:
                 write_glove_files(self.home)
             except (OSError, ValueError):
@@ -744,11 +744,6 @@ class App:
                 self.glove = tk.PhotoImage(file=str(selector))
             except tk.TclError:
                 self.glove = None
-        if pointer.exists():
-            try:
-                root.configure(cursor="@" + str(pointer))
-            except tk.TclError:
-                pass   # this platform can't use an image as the pointer; the arrow stays
 
         base = font.nametofont("TkDefaultFont")
         if IS_WIN and base.cget("size") < 10:
