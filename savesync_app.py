@@ -520,10 +520,20 @@ class Sounds:
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             for name, make in SOUNDS.items():
+                own = next((self.dir / f"{name}{ext}" for ext in (".wav", ".mp3")
+                            if (self.dir / f"{name}{ext}").is_file()), None)   # your own sound
                 p = self.dir / f"{name}-v{SOUND_VERSION}.wav"
                 if not p.exists():
                     p.write_bytes(make())
-                self.paths[name] = p
+                self.paths[name] = own or p
+            readme = self.dir / "README.txt"
+            if not readme.exists():
+                readme.write_text("savesync's menu sounds.\n\nTo use your own, put a WAV file here named\n"
+                                  "  cursor.wav   (moving onto a button or row)\n"
+                                  "  confirm.wav  (clicking a button)\n"
+                                  "(.mp3 works too.)\n"
+                                  "and reopen the savesync app. Delete it to go back to the built-in sound.\n",
+                                  "utf-8")
         except OSError:
             self.paths = {}
         self.player = None
@@ -552,7 +562,9 @@ class Sounds:
             return
         self.last = now
         try:
-            if IS_WIN:
+            if IS_WIN and path.suffix.lower() == ".mp3":
+                self._play_mci(name, path)
+            elif IS_WIN:
                 import winsound
                 winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
             elif IS_MAC:
@@ -561,6 +573,19 @@ class Sounds:
                 subprocess.Popen([self.player, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, RuntimeError):
             pass
+
+
+    def _play_mci(self, name, path):
+        """MP3 on Windows, through the Media Control Interface (no extra installs)."""
+        import ctypes
+        mci = ctypes.windll.winmm.mciSendStringW
+        alias = f"savesync_{name}"
+        opened = getattr(self, "_opened", set())
+        if alias not in opened:
+            if mci(f'open "{path}" type mpegvideo alias {alias}', None, 0, None) != 0:
+                return
+            self._opened = opened | {alias}
+        mci(f"play {alias} from 0", None, 0, None)
 
 
 SOUND = None   # set by App; Button and GloveList play through it
@@ -1214,6 +1239,8 @@ class App:
         tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["accent"], font=self.f_code).pack(side="left", padx=(8, 6))
         self.btn(bar, "Copy", self.copy_code, small=True).pack(side="left")
         self.btn(bar, "Open log file", self.open_log, "ghost").pack(side="right")
+        self.btn(bar, "Sounds folder", lambda: open_path(SOUND.dir) if SOUND else None, "ghost",
+                 small=True).pack(side="right", padx=(0, 8))
         self.sound_btn = self.btn(bar, self._sound_label(), self.toggle_sound, "ghost", small=True)
         self.sound_btn.pack(side="right", padx=(0, 8))
         self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
