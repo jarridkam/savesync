@@ -306,6 +306,9 @@ def parse_host_port(text: str, default_port: int):
     """'host', 'host:port' or an IP address -> (host, port). Refuses what can't be an address."""
     text = text.strip()
     host, port = text, default_port
+    if text.count(":") > 1 or text.startswith("["):
+        raise SyncError(f"'{text}' looks like an IPv6 address; savesync talks IPv4 only. "
+                        f"Use the device's IPv4 address (like 192.168.1.20) or its name")
     if text.count(":") == 1:
         host, port_text = text.rsplit(":", 1)
         if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
