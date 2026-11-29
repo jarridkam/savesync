@@ -1236,6 +1236,27 @@ def known_game_names(cfg):
     return sorted(names)
 
 
+def suggest_game_name(gf, game, known=()):
+    """A name for a found game: one another device already uses for it, else its name without
+    a version number ("OpenMW 0.51.0" -> "openmw"), so every device lands on the same name."""
+    base = re.sub(r"(\s+v?\d+(\.\d+)+[a-z0-9-]*)+\s*$", "", game.name, flags=re.I) or game.name
+    suggestion = slugify(base)
+    for n in known:
+        if gf.name_match(gf.norm(n), "", game.keys) or gf.norm(n) == gf.norm(suggestion):
+            return n
+    return suggestion
+
+
+def synced_as(cfg, folder, except_name=None):
+    """The game name that already syncs this folder, if any (one folder under two names would
+    sync the same files twice under different names)."""
+    target = os.path.normcase(str(expand_path(folder).resolve()))
+    for name, path in cfg.raw.get("games", {}).items():
+        if name != except_name and os.path.normcase(str(expand_path(path).resolve())) == target:
+            return name
+    return None
+
+
 def pick_game(home, gf, term):
     """Search -> pick a game -> pick its save folder -> name it. True if a game was added."""
     cfg = Config(home)
@@ -1272,12 +1293,13 @@ def pick_game(home, gf, term):
         return False
     folder = cands[idx].path
 
+    same = synced_as(cfg, folder)
+    if same:
+        print(f"That folder already syncs as '{same}'.")
+        return False
+
     known = known_game_names(cfg)
-    suggestion = slugify(game.name)
-    for n in known:
-        if gf.name_match(gf.norm(n), "", game.keys) or gf.norm(n) == gf.norm(suggestion):
-            suggestion = n
-            break
+    suggestion = suggest_game_name(gf, game, known)
     if known:
         print(f"Names your other devices use: {', '.join(known)}  (same name = synced together)")
     while True:
@@ -1336,6 +1358,10 @@ def cmd_add_game(args, home):
     if not GAME_NAME_RE.match(args.name):
         raise SyncError("Game name may only use letters, digits, '.', '_' and '-' (not starting with '.' or '-')")
     cfg = Config(home)
+    same = synced_as(cfg, args.path, except_name=args.name)
+    if same:
+        raise SyncError(f"That folder already syncs as '{same}'. Run `remove-game {same}` first "
+                        f"to use a different name.")
     cfg.raw.setdefault("games", {})[args.name] = args.path
     Config.write(home, cfg.raw)
     root = Config(home).games[args.name].root
@@ -1608,9 +1634,7 @@ def cmd_install_autostart(args, home):
             f'start "" "{pythonw}" "{script}" serve\r\n', "utf-8")
         stop_running_windows()  # so the new settings take effect
         time.sleep(1)
-        env = dict(os.environ, SAVESYNC_HOME=str(home))
-        subprocess.Popen([str(pythonw), str(script), "serve"], env=env, close_fds=True,
-                         creationflags=0x00000008 | 0x00000200)  # detached, own process group
+        start_background(home)
         print("savesync now starts when you sign in, and is running.")
         print("If Windows Firewall asks, allow Python on PRIVATE networks.")
         print(f"Log: {home / 'savesync.log'}")
@@ -1618,6 +1642,22 @@ def cmd_install_autostart(args, home):
         install_systemd(home, script)
     else:
         raise SyncError(f"Autostart isn't set up for this OS yet; add `{script} serve` to your startup apps.")
+
+
+def start_background(home: Path):
+    """Start the installed background `serve` now, without changing the start-at-login setup."""
+    script = home / "savesync.py"
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "kickstart", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"], capture_output=True)
+    elif os.name == "nt":
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        if not pythonw.exists():
+            pythonw = Path(sys.executable)
+        env = dict(os.environ, SAVESYNC_HOME=str(home))
+        subprocess.Popen([str(pythonw), str(script), "serve"], env=env, close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)  # detached, own process group
+    else:
+        subprocess.run(["systemctl", "--user", "start", "savesync.service"], capture_output=True)
 
 
 def stop_running_windows():

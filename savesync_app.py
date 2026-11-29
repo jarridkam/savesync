@@ -772,6 +772,7 @@ class App:
         self.q = queue.Queue()
         self.found = []          # devices seen on the network
         self.running = None
+        self.revived = False     # tried restarting the background sync once this session
         self.windows = []        # (frame, top colour, bottom colour) to paint with gradients
         root.title("savesync")
         root.configure(bg=PAL["page"])
@@ -1232,6 +1233,14 @@ class App:
             if running:
                 self.set_status("●  Syncing in the background", PAL["ok"])
                 self.head_btn.set_text("Turn off")
+            elif not self.revived and ss.autostart_installed():
+                # Syncing is turned on but the background copy isn't running (it stopped or
+                # crashed): start it again instead of asking the user to.
+                self.revived = True
+                self.set_status("Starting…", PAL["text"])
+                self.bg(lambda: ss.start_background(ss.savesync_home()),
+                        lambda _: self.root.after(4000, self.refresh_status),
+                        lambda e: self.root.after(4000, self.refresh_status))
             else:
                 self.set_status("○  Not running — click Turn on", PAL["bad"])
                 self.head_btn.set_text("Turn on")
@@ -1483,6 +1492,7 @@ class AddGameDialog(Dialog):
         self.gf = ss.load_gamefinder()
         self.games, self.cands, self.known = [], [], []
         self.chosen_folder = None
+        self.picked, self.auto_name = None, None
 
         inner, _ = app.card(self.page, "\U0001F50D  Search for a game on this computer")
         srow = tk.Frame(inner, bg=PAL["win_mid"])
@@ -1523,6 +1533,11 @@ class AddGameDialog(Dialog):
             self.known = names
             if names and self.known_label.winfo_exists():
                 self.known_label.configure(text="Names your other devices use: " + ", ".join(names))
+                # A game may have been picked before the names arrived: if its name is still the
+                # automatic one, switch to the name the other devices use.
+                if self.picked and self.name.get() == self.auto_name:
+                    self.auto_name = ss.suggest_game_name(self.gf, self.picked, names)
+                    self.name.set(self.auto_name)
         app.bg(lambda: ss.known_game_names(app.config()), got_known, lambda e: None)
 
     def search(self):
@@ -1559,12 +1574,9 @@ class AddGameDialog(Dialog):
         game = self.games[idx]
         self.folder_list.clear()
         self.folder_hint.configure(text=f"Looking for {game.name}'s saves…")
-        suggestion = ss.slugify(game.name)
-        for n in self.known:
-            if self.gf.name_match(self.gf.norm(n), "", game.keys) or self.gf.norm(n) == self.gf.norm(suggestion):
-                suggestion = n
-                break
-        self.name.set(suggestion)
+        self.picked = game
+        self.auto_name = ss.suggest_game_name(self.gf, game, self.known)
+        self.name.set(self.auto_name)
 
         def show(cands):
             if not self.win.winfo_exists():
@@ -1608,6 +1620,10 @@ class AddGameDialog(Dialog):
                 return messagebox.showerror("savesync", "Pick a save folder first.", parent=self.win)
             folder = self.cands[idx].path
         cfg = self.app.config()
+        same = ss.synced_as(cfg, folder, except_name=name)
+        if same:
+            return messagebox.showerror("savesync", f"That folder already syncs as {same}. To use a "
+                                                    f"different name, remove {same} first.", parent=self.win)
         old = cfg.raw.get("games", {}).get(name)
         if old and ss.expand_path(old) != folder:
             if not messagebox.askyesno("savesync", f"{name} already syncs {old}. Replace it?", parent=self.win):
