@@ -39,6 +39,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
 import logging
 import logging.handlers
@@ -56,13 +57,16 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3                # every device must run the same major version
 HTTP_PORT = 47821          # TCP: file transfer
 DISCOVERY_PORT = 47820     # UDP: finding other devices
 MTIME_TOLERANCE = 2.0      # seconds; SD cards (FAT) only keep mtimes to 2 s
 SETTLE_SECONDS = 10        # leave files alone while a game may still be writing them
-MAX_CLOCK_SKEW = 300       # reject signed requests older or newer than this
-MAX_BODY = 512 * 1024 * 1024
+MAX_CLOCK_SKEW = 300       # reject signed messages older or newer than this
+MAX_BODY = 256 * 1024 * 1024
+MIN_CODE_LENGTH = 12       # pairing code characters (new codes have 16)
+KDF_ITERATIONS = 100_000   # PBKDF2 rounds turning the pairing code into keys
+AUTH_FAILS_PER_MINUTE = 10 # an address gets ignored for a minute after this many bad requests
 ANNOUNCE_EVERY = 30
 PEER_TIMEOUT = 120
 POLL_EVERY = 5
@@ -114,6 +118,106 @@ def sha256_hex(data: bytes) -> str:
 
 def sign(key: bytes, *parts: str) -> str:
     return hmac.new(key, "\n".join(parts).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+_KEY_CACHE = {}
+
+
+def derive_keys(code: str):
+    """Turn a pairing code into (signing key, encryption key).
+
+    PBKDF2 makes guessing the code from captured traffic slow; the salt pins
+    the result to this protocol version, so old devices can't half-talk to new ones.
+    """
+    code = normalize_code(code)
+    keys = _KEY_CACHE.get(code)
+    if keys is None:
+        raw = hashlib.pbkdf2_hmac("sha256", code.encode(), f"savesync-v{VERSION}".encode(), KDF_ITERATIONS, 64)
+        keys = _KEY_CACHE[code] = (raw[:32], raw[32:])
+    return keys
+
+
+def seal(enc_key: bytes, nonce: str, data: bytes) -> bytes:
+    """Encrypt or decrypt `data` with a SHAKE256 keystream (same call both ways).
+
+    `nonce` must never repeat for one key: callers use a fresh random value per
+    message, and the nonce travels inside the signed fields so it can't be swapped.
+    """
+    if not data:
+        return data
+    out = bytearray()
+    chunk = 4 << 20
+    for i in range(0, len(data), chunk):
+        piece = data[i:i + chunk]
+        stream = hashlib.shake_256(enc_key + nonce.encode() + b"\0" + str(i).encode()).digest(len(piece))
+        out += (int.from_bytes(piece, "big") ^ int.from_bytes(stream, "big")).to_bytes(len(piece), "big")
+    return bytes(out)
+
+
+def address_allowed(host: str, allow_public=False) -> bool:
+    """savesync only talks to addresses on home networks and VPNs unless told otherwise."""
+    if allow_public:
+        return True
+    try:
+        a = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    if isinstance(a, ipaddress.IPv4Address) and a in ipaddress.ip_network("100.64.0.0/10"):
+        return True   # Tailscale and other carrier-grade NAT ranges
+    return a.is_private or a.is_loopback or a.is_link_local
+
+
+def clean_text(text, limit=64) -> str:
+    """Peer-supplied text headed for the log or the screen: printable, short."""
+    return "".join(ch for ch in str(text)[:limit] if ch.isprintable())
+
+
+class SeenNonces:
+    """Remembers message nonces for the clock-skew window so a captured message
+    can't be replayed. Shared by the HTTP server and discovery."""
+
+    def __init__(self):
+        self.seen = {}
+        self.lock = threading.Lock()
+
+    def first_time(self, nonce: str) -> bool:
+        now = time.time()
+        with self.lock:
+            if len(self.seen) > 50_000:
+                self.seen = {k: t for k, t in self.seen.items() if t > now}
+            if self.seen.get(nonce, 0) > now:
+                return False
+            self.seen[nonce] = now + 2 * MAX_CLOCK_SKEW
+            return True
+
+
+class FailCounter:
+    """Per-address count of rejected requests; too many and the address is ignored for a while."""
+
+    def __init__(self):
+        self.fails = {}
+        self.lock = threading.Lock()
+
+    def blocked(self, host: str) -> bool:
+        with self.lock:
+            count, until = self.fails.get(host, (0, 0))
+            return count >= AUTH_FAILS_PER_MINUTE and time.time() < until
+
+    def record(self, host: str):
+        now = time.time()
+        with self.lock:
+            if len(self.fails) > 10_000:
+                self.fails = {h: v for h, v in self.fails.items() if v[1] > now}
+            count, until = self.fails.get(host, (0, 0))
+            if now >= until:
+                count, until = 0, now + 60
+            self.fails[host] = (count + 1, until)
+
+
+NONCES = SeenNonces()
+FAILS = FailCounter()
 
 
 def rev_of(fingerprint) -> str:
@@ -182,7 +286,11 @@ class Config:
         self.device_name = data["device_name"]
         self.device_id = data["device_id"]
         self.code = data["pairing_code"]
-        self.key = hashlib.sha256(b"savesync-v1:" + normalize_code(self.code).encode()).digest()
+        if len(normalize_code(self.code)) < MIN_CODE_LENGTH:
+            raise SyncError(f"The pairing code is too short (savesync {VERSION} needs {MIN_CODE_LENGTH}+ "
+                            f"characters). Run `init --force` on every device with a new code.")
+        self.key, self.enc_key = derive_keys(self.code)
+        self.allow_public = bool(data.get("allow_public", False))
         self.port = int(data.get("port", HTTP_PORT))
         self.discovery_port = int(data.get("discovery_port", DISCOVERY_PORT))
         self.peers = list(data.get("peers", []))
@@ -461,9 +569,21 @@ class Server(http.server.ThreadingHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = f"savesync/{VERSION}"
+    sys_version = ""           # don't advertise the Python version
+    timeout = 30               # drop connections that stall
 
     def log_message(self, fmt, *args):
         log.debug("http %s " + fmt, self.client_address[0], *args)
+
+    def handle(self):
+        # Decide on the address before reading a single header line.
+        if not address_allowed(self.client_address[0], self.server.cfg.allow_public):
+            log.warning("Ignored a connection from %s: not a home-network address "
+                        "(set \"allow_public\": true in config.json to allow it)", self.client_address[0])
+            return
+        if FAILS.blocked(self.client_address[0]):
+            return
+        super().handle()
 
     def do_GET(self):
         self._handle("GET")
@@ -474,43 +594,71 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         self._handle("DELETE")
 
+    def _reject(self, status, why):
+        """Unauthenticated reply: nothing about this device, and the connection is dropped
+        without reading the body."""
+        FAILS.record(self.client_address[0])
+        log.warning("Rejected a request from %s: %s", self.client_address[0], why)
+        self.close_connection = True
+        self._reply(status, {"error": "unauthorized"}, None)
+
     def _handle(self, method):
         cfg = self.server.cfg
-        req_sig = self.headers.get("X-Savesync-Sig", "")
+        h = self.headers
+        ts, nonce = h.get("X-Savesync-Time", ""), h.get("X-Savesync-Nonce", "")
+        body_hash, req_sig = h.get("X-Savesync-Hash", ""), h.get("X-Savesync-Sig", "")
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= length <= MAX_BODY:
-                return self._reply(413, {"error": "too large"}, "")
+            length = int(h.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        # Everything is checked against the headers alone, before any body is read,
+        # so an unknown device can't make us buffer a large upload.
+        if not 0 <= length <= MAX_BODY or len(self.path) > 4096:
+            return self._reject(413, "too large")
+        expected = sign(cfg.key, "req", method, self.path, ts, nonce, body_hash)
+        if not ts.isdigit() or abs(time.time() - int(ts)) > MAX_CLOCK_SKEW:
+            return self._reject(401, f"its clock is off, or it runs another savesync version "
+                                     f"(theirs: {clean_text(h.get('X-Savesync-Version', '?'))}, ours: {VERSION})")
+        if not hmac.compare_digest(expected, req_sig):
+            theirs = clean_text(h.get("X-Savesync-Version", "?"))
+            return self._reject(401, "different pairing code" if theirs == str(VERSION) else
+                                f"different pairing code or savesync version (theirs: {theirs}, ours: {VERSION})")
+        if len(nonce) < 16 or not NONCES.first_time(nonce):
+            return self._reject(401, "repeated request")
+        try:
             body = self.rfile.read(length) if length else b""
-            ts = self.headers.get("X-Savesync-Time", "")
-            expected = sign(cfg.key, method, self.path, ts, sha256_hex(body))
-            if (not ts.isdigit() or abs(time.time() - int(ts)) > MAX_CLOCK_SKEW
-                    or not hmac.compare_digest(expected, req_sig)):
-                log.warning("Rejected a request from %s (different pairing code, or its clock is off)",
-                            self.client_address[0])
-                return self._reply(401, {"error": "unauthorized"}, "")
+            if not hmac.compare_digest(sha256_hex(body), body_hash):
+                raise SyncError("body doesn't match its signature")
+            body = seal(cfg.enc_key, "req" + nonce, body)
             url = urllib.parse.urlsplit(self.path)
             query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query, keep_blank_values=True).items()}
-            sender = urllib.parse.unquote(self.headers.get("X-Savesync-From", "")) or self.client_address[0]
+            sender = clean_text(urllib.parse.unquote(h.get("X-Savesync-From", ""))) or self.client_address[0]
             status, payload, headers = dispatch(self.server.store, method, url.path, query, body, sender)
         except PeerRefused as e:
             status, payload, headers = e.status, {"error": e.message}, {}
         except SyncError as e:
             status, payload, headers = 400, {"error": str(e)}, {}
-        except Exception as e:  # keep serving whatever happens
+        except Exception:  # keep serving whatever happens; details stay in our log
             log.exception("error handling %s %s", method, self.path)
-            status, payload, headers = 500, {"error": str(e)}, {}
+            status, payload, headers = 500, {"error": "internal error"}, {}
         self._reply(status, payload, req_sig, headers)
 
     def _reply(self, status, payload, req_sig, headers=None):
+        """Signed (and encrypted) reply to an authenticated request; plain otherwise."""
         is_bytes = isinstance(payload, bytes)
         data = payload if is_bytes else json.dumps(payload).encode()
+        headers = dict(headers or {})
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream" if is_bytes else "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Savesync-Version", str(VERSION))
         if req_sig:
-            self.send_header("X-Savesync-Sig", sign(self.server.cfg.key, "resp", req_sig, sha256_hex(data)))
-        for k, v in (headers or {}).items():
+            nonce = secrets.token_hex(16)
+            data = seal(self.server.cfg.enc_key, "resp" + nonce, data)
+            self.send_header("X-Savesync-Nonce", nonce)
+            self.send_header("X-Savesync-Sig", sign(self.server.cfg.key, "resp", req_sig, nonce, str(status),
+                                                    sha256_hex(data), headers.get("X-Savesync-Mtime", "")))
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in headers.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
@@ -574,11 +722,16 @@ class HttpPeer:
 
     def _request(self, method, path, params=None, body=b""):
         target = path + ("?" + urllib.parse.urlencode(params) if params else "")
-        ts = str(int(time.time()))
-        sig = sign(self.cfg.key, method, target, ts, sha256_hex(body))
+        ts, nonce = str(int(time.time())), secrets.token_hex(16)
+        body = seal(self.cfg.enc_key, "req" + nonce, body)
+        body_hash = sha256_hex(body)
+        sig = sign(self.cfg.key, "req", method, target, ts, nonce, body_hash)
         headers = {
             "X-Savesync-Time": ts,
+            "X-Savesync-Nonce": nonce,
+            "X-Savesync-Hash": body_hash,
             "X-Savesync-Sig": sig,
+            "X-Savesync-Version": str(VERSION),
             "X-Savesync-From": urllib.parse.quote(self.cfg.device_name),
             "Content-Length": str(len(body)),
         }
@@ -591,12 +744,19 @@ class HttpPeer:
             raise PeerUnreachable(f"can't reach {self.label}: {e}") from e
         finally:
             conn.close()
-        if resp.status == 401:
+        if resp.status in (401, 413):
+            theirs = clean_text(resp.getheader("X-Savesync-Version", "") or "?")
+            if theirs != str(VERSION):
+                raise PeerUnreachable(f"{self.label} runs savesync {theirs}, this device runs {VERSION}: "
+                                      f"update both to the same version")
             raise PeerUnreachable(f"{self.label} rejected us: check both devices use the same "
                                   f"pairing code and have the right time set")
-        if not hmac.compare_digest(resp.getheader("X-Savesync-Sig", ""),
-                                   sign(self.cfg.key, "resp", sig, sha256_hex(data))):
+        resp_nonce = resp.getheader("X-Savesync-Nonce", "") or ""
+        expected = sign(self.cfg.key, "resp", sig, resp_nonce, str(resp.status), sha256_hex(data),
+                        resp.getheader("X-Savesync-Mtime", "") or "")
+        if len(resp_nonce) < 16 or not hmac.compare_digest(resp.getheader("X-Savesync-Sig", "") or "", expected):
             raise PeerUnreachable(f"{self.label}'s reply failed verification (different pairing code?)")
+        data = seal(self.cfg.enc_key, "resp" + resp_nonce, data)
         if resp.status >= 400:
             try:
                 message = json.loads(data).get("error", "")
@@ -705,26 +865,40 @@ class Discovery:
         self.sock = None
         self.own_ids = {cfg.device_id, store.id}
 
-    def _sig(self, kind, id_, name, port, serving, vault, rev, ts):
-        return sign(self.cfg.key, "disc", kind, id_, name, str(port), str(serving), str(vault), rev, ts)
+    def _sig(self, kind, id_, name, port, serving, vault, rev, ts, nonce, ips):
+        return sign(self.cfg.key, "disc", kind, id_, name, str(port), str(serving), str(vault), rev, ts,
+                    nonce, ",".join(ips))
 
     def message(self, kind):
         s = self.store
-        ts = str(int(time.time()))
+        ts, nonce = str(int(time.time())), secrets.token_hex(16)
+        ips = sorted(local_ipv4s())
         msg = {"app": "savesync", "v": VERSION, "type": kind, "id": s.id, "name": s.name,
                "port": self.cfg.port, "serving": self.serving, "vault": s.is_vault,
-               "rev": self.rev, "ts": ts}
-        msg["sig"] = self._sig(kind, s.id, s.name, self.cfg.port, self.serving, s.is_vault, self.rev, ts)
+               "rev": self.rev, "ts": ts, "nonce": nonce, "ips": ips}
+        msg["sig"] = self._sig(kind, s.id, s.name, self.cfg.port, self.serving, s.is_vault, self.rev, ts, nonce, ips)
         return json.dumps(msg).encode()
 
-    def parse(self, data):
+    def parse(self, data, host):
+        """A message counts only if it's signed with our code, fresh, never seen before,
+        and really came from the address it claims (so nobody can point us at their machine)."""
+        if not address_allowed(host, self.cfg.allow_public):
+            return None
         try:
             m = json.loads(data)
             if m.get("app") != "savesync" or m.get("id") in self.own_ids:
                 return None
+            ips, nonce = m["ips"], m["nonce"]
+            if (not isinstance(ips, list) or not all(isinstance(ip, str) for ip in ips)
+                    or not isinstance(nonce, str) or len(nonce) < 16):
+                return None
             expected = self._sig(m["type"], m["id"], m["name"], m["port"], m["serving"],
-                                 m["vault"], m["rev"], m["ts"])
+                                 m["vault"], m["rev"], m["ts"], nonce, ips)
             if not hmac.compare_digest(expected, m["sig"]) or abs(time.time() - int(m["ts"])) > MAX_CLOCK_SKEW:
+                return None
+            if host not in ips or not PEER_ID_RE.match(str(m["id"])) or not 0 < int(m["port"]) < 65536:
+                return None
+            if not NONCES.first_time("disc:" + nonce):
                 return None
             return m
         except (ValueError, KeyError, TypeError):
@@ -733,9 +907,9 @@ class Discovery:
     def _remember(self, m, host):
         if m.get("serving"):
             with self.lock:
-                self.peers[m["id"]] = {"id": m["id"], "name": m["name"], "host": host,
+                self.peers[m["id"]] = {"id": m["id"], "name": clean_text(m["name"]), "host": host,
                                        "port": int(m["port"]), "vault": bool(m["vault"]),
-                                       "rev": str(m["rev"]), "seen": time.time()}
+                                       "rev": clean_text(m["rev"], 32), "seen": time.time()}
 
     def start(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -757,7 +931,7 @@ class Discovery:
             except OSError:
                 time.sleep(1)
                 continue
-            m = self.parse(data)
+            m = self.parse(data, addr[0])
             if not m:
                 continue
             self._remember(m, addr[0])
@@ -791,7 +965,7 @@ class Discovery:
                     break
                 except OSError:
                     continue
-                m = self.parse(data)
+                m = self.parse(data, addr[0])
                 if m:
                     self._remember(m, addr[0])
         return self.current()
@@ -995,8 +1169,8 @@ def init_device(home: Path, name=None, code=None, force=False) -> str:
     if path.exists() and not force:
         raise SyncError(f"Already set up ({path}). Use --force to start over.")
     code = format_code(code) if code else new_code()
-    if len(normalize_code(code)) < 8:
-        raise SyncError("Pairing code is too short")
+    if len(normalize_code(code)) < MIN_CODE_LENGTH:
+        raise SyncError(f"Pairing code is too short (needs at least {MIN_CODE_LENGTH} letters and digits)")
     Config.write(home, {
         "device_name": name or default_device_name(),
         "device_id": str(uuid.uuid4()),

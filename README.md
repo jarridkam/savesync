@@ -11,9 +11,9 @@ on any save you make reaches your other devices within about 30 seconds.
 - **Deletes follow too.** Delete an old save in one place and it's removed everywhere.
 - **Nothing is lost.** Before a file is overwritten or deleted, a copy goes to
   `~/.savesync/backups/` (and `SaveVault/.savesync-backups/` for the vault).
-- **Private to your devices.** Devices only talk to others with the same pairing code,
-  and every request is signed with it. Saves aren't encrypted in transit, which is
-  fine on your own wifi but not on public networks.
+- **Private to your devices.** Devices only talk to others with the same pairing code;
+  every message is signed and encrypted with it, and anything from outside your home
+  network or VPN is ignored. See [Security](#security).
 
 OpenMW saves only load if both devices have the same mod list. This USB stick
 setup takes care of that.
@@ -227,10 +227,53 @@ addresses or names, so you can give the `savesync` folder to anyone:
 - Each household picks its own vault host: any always-on computer or Pi, with
   `vault host`, then `vault connect <address>` wherever discovery doesn't reach.
 
-savesync is made for home networks. Saves are signed but **not encrypted**, so don't
-open its port to the internet. To reach a vault from outside the house, put the
-devices on a private VPN such as Tailscale or WireGuard, then use the host's VPN
-address with `vault connect`.
+savesync is made for home networks, and by default it refuses anything that doesn't
+come from one (see below). To reach a vault from outside the house, put the devices on
+a private VPN such as Tailscale or WireGuard, then use the host's VPN address with
+`vault connect`. Don't forward its ports on your router.
+
+## Security
+
+savesync listens on your network, so it's built so that a stranger on the same wifi,
+a device that got hacked, or a bot scanning the internet can't read your saves, change
+them, or use the port as a way in. In short:
+
+- **Nothing happens without the pairing code.** Every request and reply carries a
+  signature (HMAC-SHA256) made with keys derived from the code (PBKDF2, 100,000 rounds).
+  A request that isn't signed correctly is rejected from its headers alone: the body is
+  never read, nothing is stored, and the reply says only "unauthorized". The listing of
+  games, the device name and the version are only given to devices that have the code.
+- **Saves are encrypted in transit.** Request and reply bodies (save files, file lists)
+  are encrypted with a per-message key, so someone recording your wifi traffic sees
+  only noise. Headers only carry the signature, a timestamp and random nonces.
+- **Replays don't work.** Every message has a one-time nonce and a timestamp; a captured
+  message can't be sent again, and messages more than 5 minutes old are refused. Replies
+  are bound to the request they answer, so they can't be swapped or altered.
+- **Only home-network addresses are accepted.** Connections and discovery packets from
+  public internet addresses are dropped before any data is read, even if a port got
+  forwarded by mistake. Private ranges (10.x, 172.16-31.x, 192.168.x), link-local and
+  VPN ranges such as Tailscale's 100.64.x are allowed. If you really need to accept
+  public addresses, set `"allow_public": true` in `~/.savesync/config.json`.
+- **Brute force is slow.** New pairing codes have 16 characters (80 bits), codes under
+  12 characters are refused, deriving the keys is deliberately slow, and an address that
+  sends 10 bad requests within a minute is ignored for a minute.
+- **File paths are checked.** A device with the code can only read and write files
+  inside the save folders you chose (and inside the vault), never anywhere else. Paths
+  with `..`, drive letters or backslashes are refused.
+- **No surprises in the logs.** Names and text sent by other devices are trimmed to
+  printable characters before they're logged or shown.
+
+What it does **not** protect against: anyone who has your pairing code is trusted
+completely, like a family member with a key to the house. They can read, change and
+delete the saves you chose to sync (backups are kept). Treat the code like a wifi
+password: don't post it, and run `init --force` with a new code on every device if it
+leaks. savesync doesn't try to hide which port it's listening on, and like any program
+on your computer it's only as safe as the computer itself.
+
+Every device must run the same savesync version: version 3 changed the protocol, so
+after updating one device, update them all (copy the new files over and run
+`install-autostart` again). A device on an older version shows up in the log as
+"runs savesync 2, this device runs 3".
 
 ## Troubleshooting
 
@@ -239,7 +282,10 @@ address with `vault connect`.
   common on guest networks). If so, use `add-peer <other device's IP>`; `status` shows
   each device's IP.
 - **"rejected us".** The pairing codes don't match, or a device's clock is more than 5
-  minutes off. Turn on automatic date and time.
+  minutes off. Turn on automatic date and time. If it says the other device runs a
+  different savesync version, update both to the same files.
+- **"not a home-network address".** The other device reached you from a public IP
+  address. Normally that means a router or VPN is set up unusually; see [Security](#security).
 - **A game syncs on one device but not the other.** Check that both use the same game
   name (`status` lists them).
 - **Restore an old save.** Copy it back from `~/.savesync/backups/<game>/<date-time>/`.
@@ -254,5 +300,6 @@ would be the natural device to fetch from the consoles whenever they're on the n
 
 ## Network details
 
-- TCP port 47821 for file transfer, UDP port 47820 for discovery.
+- TCP port 47821 for file transfer, UDP port 47820 for discovery. Both only accept
+  signed messages from the home network; see [Security](#security).
 - Config and sync history: `~/.savesync/` (set `SAVESYNC_HOME` to use another folder).
