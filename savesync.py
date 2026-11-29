@@ -430,20 +430,28 @@ class Folder:
             yield from self._walk_dir(start)
 
     def _walk_dir(self, start):
-        for dirpath, dirnames, filenames in os.walk(start):
-            dirnames[:] = sorted(d for d in dirnames if not ignored(d))
-            for fn in sorted(filenames):
-                if ignored(fn):
-                    continue
-                full = os.path.join(dirpath, fn)
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    continue
-                yield Path(full).relative_to(self.root).as_posix(), full, st
+        # scandir's own stat: one syscall per file, which matters on folders of 60k+ files
+        try:
+            entries = sorted(os.scandir(start), key=lambda e: e.name)
+        except OSError:
+            return
+        root = str(self.root)
+        for e in entries:
+            if ignored(e.name):
+                continue
+            try:
+                if e.is_dir():
+                    yield from self._walk_dir(e.path)
+                elif e.is_file():
+                    st = e.stat()
+                    yield os.path.relpath(e.path, root).replace(os.sep, "/"), e.path, st
+            except OSError:
+                continue
 
     def fingerprint(self):
         when, fp = self._fp
+        if fp is not None and self.progress:
+            return fp      # a first scan is hashing this folder; don't fight it for the disk
         if fp is None or time.time() - when > 3:
             fp = tuple((rel, st.st_size, st.st_mtime_ns) for rel, _, st in self._walk())
             self._fp = (time.time(), fp)
