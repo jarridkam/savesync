@@ -150,22 +150,26 @@ def icon_source():
 
 
 def load_png(path):
-    """Decode an 8-bit, non-interlaced RGB/RGBA PNG. Returns (w, h, rows of RGBA bytes)."""
+    """Decode an 8-bit, non-interlaced RGB, RGBA or palette PNG. Returns (w, h, rows of RGBA bytes)."""
     data = Path(path).read_bytes()
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("not a PNG")
-    pos, idat, w = 8, [], None
+    pos, idat, w, palette, trns = 8, [], None, None, b""
     while pos < len(data):
         n, = struct.unpack(">I", data[pos:pos + 4])
         kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
         if kind == b"IHDR":
             w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
-            if depth != 8 or ctype not in (2, 6) or interlace:
-                raise ValueError("icon.png must be an 8-bit RGB or RGBA PNG without interlacing")
+            if depth != 8 or ctype not in (2, 3, 6) or interlace:
+                raise ValueError(f"{path}: must be an 8-bit RGB, RGBA or palette PNG without interlacing")
+        elif kind == b"PLTE":
+            palette = [body[i:i + 3] for i in range(0, len(body), 3)]
+        elif kind == b"tRNS":
+            trns = body
         elif kind == b"IDAT":
             idat.append(body)
         pos += 12 + n
-    bpp = 4 if ctype == 6 else 3
+    bpp = {2: 3, 3: 1, 6: 4}[ctype]
     raw = zlib.decompress(b"".join(idat))
     stride = w * bpp
     rows, prev = [], bytearray(stride)
@@ -189,7 +193,12 @@ def load_png(path):
                 pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
                 line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
         prev = line
-        if bpp == 3:
+        if bpp == 1:   # palette index -> RGBA
+            rgba = bytearray()
+            for idx in line:
+                rgba += palette[idx] + bytes((trns[idx] if idx < len(trns) else 255,))
+            line = rgba
+        elif bpp == 3:
             rgba = bytearray(w * 4)
             rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = line[0::3], line[1::3], line[2::3], b"\xff" * w
             line = rgba
@@ -286,6 +295,83 @@ def ico_bytes() -> bytes:
     return header + dirs + b"".join(pngs)
 
 
+# --- the pointing glove (glove.png): row selector as-is, rotated to point up as the mouse pointer
+
+def glove_source():
+    for p in (HERE / "glove.png", ss.savesync_home() / "glove.png"):
+        if p.exists():
+            return p
+    return None
+
+
+def crop_rows(rows):
+    """Drop fully transparent rows and columns around an RGBA image."""
+    w = len(rows[0]) // 4
+    opaque = [(x, y) for y, r in enumerate(rows) for x in range(w) if r[x * 4 + 3]]
+    if not opaque:
+        return rows
+    x0, x1 = min(x for x, _ in opaque), max(x for x, _ in opaque) + 1
+    y0, y1 = min(y for _, y in opaque), max(y for _, y in opaque) + 1
+    return [bytes(r[x0 * 4:x1 * 4]) for r in rows[y0:y1]]
+
+
+def rotate_ccw(rows):
+    """Turn an RGBA image a quarter turn counter-clockwise (right-pointing -> up-pointing)."""
+    w = len(rows[0]) // 4
+    return [b"".join(rows[y][x * 4:x * 4 + 4] for y in range(len(rows))) for x in range(w - 1, -1, -1)]
+
+
+def scale_up(rows, k):
+    return [b"".join(r[i:i + 4] * k for i in range(0, len(r), 4)) for r in rows for _ in range(k)]
+
+
+def glove_images():
+    """(selector rows, pointer rows, pointer hotspot). Pointer hotspot is the fingertip."""
+    src = glove_source()
+    if src is None:
+        return None, None, (0, 0)
+    w, h, rows = load_png(src)
+    selector = crop_rows(rows)
+    pointer = rotate_ccw(selector)
+    pw = len(pointer[0]) // 4
+    tip = [x for x in range(pw) if pointer[0][x * 4 + 3]]        # opaque pixels on the top row
+    hotspot = ((tip[0] + tip[-1]) // 2 if tip else pw // 2, 0)
+    return selector, pointer, hotspot
+
+
+def cur_bytes(rows, hotspot=(0, 0)) -> bytes:
+    """A Windows .cur file (32-bit BGRA, one image) from RGBA rows."""
+    h, w = len(rows), len(rows[0]) // 4
+    pixels = b""
+    for row in reversed(rows):                      # DIBs are bottom-up
+        pixels += b"".join(bytes((row[i + 2], row[i + 1], row[i], row[i + 3])) for i in range(0, len(row), 4))
+    mask_stride = ((w + 31) // 32) * 4
+    mask = b""
+    for row in reversed(rows):
+        bits = 0
+        for x in range(w):
+            if row[x * 4 + 3] == 0:
+                bits |= 1 << (mask_stride * 8 - 1 - x)
+        mask += bits.to_bytes(mask_stride, "big")
+    dib = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, len(pixels) + len(mask), 0, 0, 0, 0)
+    img = dib + pixels + mask
+    header = struct.pack("<HHH", 0, 2, 1)
+    entry = struct.pack("<BBBBHHII", w % 256, h % 256, 0, 0, hotspot[0], hotspot[1], len(img), 22)
+    return header + entry + img
+
+
+def write_glove_files(home: Path):
+    """The glove as a row selector (PNG) and as a mouse pointer (PNG for macOS, .cur for Windows)."""
+    selector, pointer, hotspot = glove_images()
+    if selector is None:
+        return
+    (home / "glove-selector.png").write_bytes(png_bytes(len(selector[0]) // 4, len(selector), selector))
+    (home / "glove-pointer.png").write_bytes(png_bytes(len(pointer[0]) // 4, len(pointer), pointer))
+    big = scale_up(pointer, 2) if len(pointer) < 24 else pointer   # Windows wants roughly 32px
+    k = 2 if len(pointer) < 24 else 1
+    (home / "glove-pointer.cur").write_bytes(cur_bytes(big, (hotspot[0] * k, hotspot[1] * k)))
+
+
 # =========================================================================== shortcuts
 
 def mac_app_path() -> Path:
@@ -314,6 +400,11 @@ def install_shortcut(home: Path):
     if src and src != home / "icon.png":
         shutil.copy2(src, home / "icon.png")
     (home / "savesync-icon.png").write_bytes(render_icon(256, 0.0, 0.2))   # for the window itself
+    (home / "savesync-dock.png").write_bytes(render_icon(256, 0.1))        # Dock tile: same margin as other apps
+    src = glove_source()
+    if src and src != home / "glove.png":
+        shutil.copy2(src, home / "glove.png")
+    write_glove_files(home)
     created = []
     if IS_MAC:
         app = mac_app_path()
@@ -396,21 +487,40 @@ def uninstall_shortcut():
 
 
 # =========================================================================== window
-# Everything is drawn with explicit colours (not the OS theme) so it looks the
-# same on Mac, Windows and Linux, and so it can actually have some colour:
-# native macOS buttons, for instance, can't be tinted at all.
+# Styled after a certain 1997 RPG's menus: dark-blue-to-black gradient windows
+# with a light double border, white text with a drop shadow, and a white glove
+# that points at whatever is selected (and is the mouse pointer, finger up). Everything is
+# drawn with explicit colours so it looks the same on Mac, Windows and Linux.
 
-# Dark theme in the icon's colours: cyan, mint, coral and cream on near-black.
 PAL = {
-    "page": "#121416", "card": "#1B1F23", "border": "#2B3137", "text": "#F4ECD3", "muted": "#9AA4AE",
-    "ink": "#121212", "cyan": "#2EE6E0", "cyan_dark": "#1FC9C3", "mint": "#7EE8A2", "coral": "#F2785A",
-    "coral_dark": "#E0603F", "cream": "#F4ECD3",
-    "soft": "#2A3036", "soft_dark": "#363D44", "select": "#1F3F42",
-    "head_a": "#22E3DC", "head_b": "#7EE8A2",
-    "log_bg": "#0B0D0F", "log_fg": "#F4ECD3", "log_dim": "#7F8A94",
+    "page": "#000008",                                  # behind the windows
+    "win_top": "#2424A0", "win_bottom": "#04041C",      # window gradient
+    "win_mid": "#14145E",                               # solid stand-in for widgets that can't gradient
+    "border_out": "#E4E4EC", "border_in": "#6A6A80",    # the double border
+    "text": "#FFFFFF", "muted": "#B4B4CC", "shadow": "#000000",
+    "accent": "#8FE3FF",                                # light blue, like menu values
+    "ok": "#9BF78F", "warn": "#FFE066", "bad": "#FF6B6B",
+    "btn_top": "#3C3CB8", "btn_bottom": "#0C0C48",      # buttons are little windows
+    "btn_hover_top": "#5A5AE0", "btn_hover_bottom": "#1C1C78",
+    "danger_top": "#B02828", "danger_bottom": "#3A0808",
+    "primary_top": "#5A5AE8", "primary_bottom": "#1C1CA8",   # the lit-up button
+    "field": "#08082C", "select": "#3030B0",            # list / text boxes, selected row
+    "heading_bg": "#1C1C70", "heading_fg": "#D8D8F4",
+    "log_bg": "#000000", "log_fg": "#FFFFFF", "log_dim": "#8C8CAC",
+    # names the dialogs use
+    "card": "#14145E", "cyan": "#8FE3FF", "mint": "#9BF78F", "coral": "#FF6B6B", "cream": "#FFF3C4",
 }
-PAL.update(blue=PAL["cyan"], blue_dark=PAL["cyan_dark"], indigo=PAL["head_a"], sky=PAL["head_a"],
-           green=PAL["mint"], amber=PAL["coral"], red=PAL["coral"], purple=PAL["cream"])
+
+
+def multi_blend(stops, t):
+    t = min(1.0, max(0.0, t)) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2)
+    return blend(stops[i], stops[i + 1], t - i)
+
+
+def blend(a, b, t):
+    a, b = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
 def round_rect(canvas, x1, y1, x2, y2, r, **kw):
@@ -419,46 +529,93 @@ def round_rect(canvas, x1, y1, x2, y2, r, **kw):
     return canvas.create_polygon(pts, smooth=True, **kw)
 
 
-def blend(a, b, t):
-    a, b = [int(a[i:i + 2], 16) for i in (1, 3, 5)], [int(b[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+def gradient_box(canvas, x1, y1, x2, y2, r, stops, vertical=True, tag="grad"):
+    """A rounded rectangle filled with a gradient, drawn as 1px lines."""
+    if vertical:
+        for y in range(int(y1), int(y2)):
+            inset = 0
+            if y < y1 + r:
+                d = y1 + r - y
+                inset = r - math.sqrt(max(0, r * r - d * d))
+            elif y > y2 - r:
+                d = y - (y2 - r)
+                inset = r - math.sqrt(max(0, r * r - d * d))
+            canvas.create_line(x1 + inset, y, x2 - inset, y, fill=multi_blend(stops, (y - y1) / max(1, y2 - y1)), tags=tag)
+    else:
+        for x in range(int(x1), int(x2)):
+            inset = 0
+            if x < x1 + r:
+                d = x1 + r - x
+                inset = r - math.sqrt(max(0, r * r - d * d))
+            elif x > x2 - r:
+                d = x - (x2 - r)
+                inset = r - math.sqrt(max(0, r * r - d * d))
+            canvas.create_line(x, y1 + inset, x, y2 - inset, fill=multi_blend(stops, (x - x1) / max(1, x2 - x1)), tags=tag)
+
+
+def shadow_text(canvas, x, y, text, font, fill=PAL["text"], anchor="w", tags=()):
+    """White text with the black drop shadow the menus use. Returns (shadow item, text item)."""
+    s = canvas.create_text(x + 2, y + 2, text=text, fill=PAL["shadow"], font=font, anchor=anchor, tags=tags)
+    t = canvas.create_text(x, y, text=text, fill=fill, font=font, anchor=anchor, tags=tags)
+    return s, t
 
 
 class Button:
-    """A rounded, coloured button drawn on a canvas (Tk's own buttons can't be coloured on macOS)."""
+    """A small gradient window with a border; the glove appears on hover."""
 
-    KINDS = {   # fill, hover fill, text
-        "primary": (PAL["cyan"], PAL["cyan_dark"], PAL["ink"]),
-        "secondary": (PAL["soft"], PAL["soft_dark"], PAL["cream"]),
-        "danger": (PAL["coral"], PAL["coral_dark"], PAL["ink"]),
-        "ghost": (PAL["card"], PAL["soft"], PAL["cyan"]),
-        "header": (PAL["ink"], "#2C2C2C", PAL["cream"]),
+    KINDS = {  # (gradient stops, hover stops, text colour, border, horizontal gradient?)
+        "primary": ([PAL["primary_top"], PAL["primary_bottom"]], ["#7878FF", "#2C2CC8"], PAL["text"], "#FFFFFF", False),
+        "secondary": ([PAL["btn_top"], PAL["btn_bottom"]], [PAL["btn_hover_top"], PAL["btn_hover_bottom"]],
+                      PAL["text"], PAL["border_out"], False),
+        "danger": ([PAL["danger_top"], PAL["danger_bottom"]], ["#D83C3C", "#5A1010"], PAL["text"], "#FFB4B4", False),
+        "ghost": ([PAL["btn_top"], PAL["btn_bottom"]], [PAL["btn_hover_top"], PAL["btn_hover_bottom"]],
+                  PAL["accent"], PAL["border_in"], False),
+        "header": ([PAL["btn_top"], PAL["btn_bottom"]], [PAL["btn_hover_top"], PAL["btn_hover_bottom"]],
+                   PAL["text"], "#FFFFFF", False),
     }
 
-    def __init__(self, parent, text, command, kind="secondary", font=None, bg=None, small=False):
+    def __init__(self, parent, text, command, kind="secondary", font=None, bg=None, small=False, glove=None):
         import tkinter as tk
         self.command = command
         self.font = font
-        self.fill, self.hover, self.fg = self.KINDS[kind]
+        self.kind = kind
+        self.stops, self.hover_stops, self.fg, self.border, self.horizontal = self.KINDS[kind]
         self.h = 26 if small else 32
-        self.pad = 12 if small else 16
+        self.pad = 10 if small else 14
+        self.glove = glove
         self.canvas = tk.Canvas(parent, height=self.h, highlightthickness=0, borderwidth=0,
-                                bg=bg or parent.cget("bg"), cursor="hand2")
+                                bg=bg or parent.cget("bg"))
         self.text = text
-        self.shape = self.label = None
+        self.hovering = False
         self._draw()
-        self.canvas.bind("<Enter>", lambda e: self.canvas.itemconfigure(self.shape, fill=self.hover))
-        self.canvas.bind("<Leave>", lambda e: self.canvas.itemconfigure(self.shape, fill=self.fill))
+        self.canvas.bind("<Enter>", lambda e: self._hover(True))
+        self.canvas.bind("<Leave>", lambda e: self._hover(False))
         self.canvas.bind("<Button-1>", lambda e: self.command and self.command())
 
     def _draw(self):
         from tkinter import font as tkfont
         f = self.font or tkfont.nametofont("TkDefaultFont")
-        w = f.measure(self.text) + 2 * self.pad
+        gw = (self.glove.width() + 6) if self.glove is not None else 0
+        w = f.measure(self.text) + 2 * self.pad + gw
+        self.w = w
         self.canvas.configure(width=w)
         self.canvas.delete("all")
-        self.shape = round_rect(self.canvas, 1, 1, w - 1, self.h - 1, self.h / 2, fill=self.fill, outline="")
-        self.label = self.canvas.create_text(w / 2, self.h / 2, text=self.text, fill=self.fg, font=f)
+        r = 7
+        gradient_box(self.canvas, 1, 1, w - 1, self.h - 1, r, self.hover_stops if self.hovering else self.stops,
+                     vertical=not self.horizontal)
+        round_rect(self.canvas, 1, 1, w - 1, self.h - 1, r, fill="", outline=self.border, width=1)
+        round_rect(self.canvas, 3, 3, w - 3, self.h - 3, r - 2, fill="", outline=PAL["border_in"], width=1)
+        cx = self.pad + gw + (w - 2 * self.pad - gw) / 2
+        if self.fg == PAL["text"]:
+            shadow_text(self.canvas, cx, self.h / 2, self.text, f, anchor="center")
+        else:
+            self.canvas.create_text(cx, self.h / 2, text=self.text, fill=self.fg, font=f, anchor="center")
+        if self.glove is not None and self.hovering:
+            self.canvas.create_image(self.pad - 6, self.h / 2, image=self.glove, anchor="w")
+
+    def _hover(self, on):
+        self.hovering = on
+        self._draw()
 
     def set_text(self, text):
         self.text = text
@@ -468,12 +625,68 @@ class Button:
         self.canvas.pack(**kw)
         return self
 
-    def grid(self, **kw):
-        self.canvas.grid(**kw)
-        return self
-
     def destroy(self):
         self.canvas.destroy()
+
+
+class GloveList:
+    """A list where the glove points at the selected row (a one-column Treeview)."""
+
+    def __init__(self, app, parent, height, columns=None):
+        ttk = app.ttk
+        self.app = app
+        self.frame = app.bordered(parent)
+        self.frame.pack(fill="x", pady=(8, 0))
+        cols = [c[0] for c in columns] if columns else ["text"]
+        self.tree = ttk.Treeview(self.frame, columns=cols, show="tree headings" if columns else "tree",
+                                 height=height, selectmode="browse")
+        gw = app.glove.width() + 12 if app.glove is not None else 0
+        self.tree.column("#0", width=gw, minwidth=gw, stretch=False, anchor="center")
+        if app.glove is not None:
+            self.tree.configure(style="Glove.Treeview")
+        if columns:
+            self.tree.heading("#0", text="")
+            for key, title, width in columns:
+                self.tree.heading(key, text=title, anchor="w")
+                self.tree.column(key, width=width, minwidth=50, anchor="w", stretch=key in ("folder", "games", "text"))
+        else:
+            self.tree.column("text", anchor="w", stretch=True)
+        self.tree.tag_configure("muted", foreground=PAL["muted"])
+        self.tree.tag_configure("bad", foreground=PAL["bad"])
+        self.tree.pack(side="left", fill="x", expand=True)
+        sb = ttk.Scrollbar(self.frame, orient="vertical", command=self.tree.yview)
+        sb.pack(side="right", fill="y")
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<<TreeviewSelect>>", self._changed)
+        self.on_select = None
+
+    def _changed(self, event=None):
+        self.point()
+        if self.on_select:
+            self.on_select()
+
+    def point(self):
+        """Put the glove next to the selected row."""
+        sel = self.tree.selection()
+        for iid in self.tree.get_children():
+            self.tree.item(iid, image=self.app.glove if (iid in sel and self.app.glove is not None) else "")
+
+    # Listbox-like helpers for the dialogs
+    def clear(self):
+        self.tree.delete(*self.tree.get_children())
+
+    def add(self, text, iid=None, tags=(), values=None):
+        return self.tree.insert("", "end", iid=iid, text=text, values=values or (), tags=tags)
+
+    def select(self, index):
+        items = self.tree.get_children()
+        if items:
+            self.tree.selection_set(items[min(index, len(items) - 1)])   # fires <<TreeviewSelect>>
+
+    def current(self):
+        items = list(self.tree.get_children())
+        sel = self.tree.selection()
+        return items.index(sel[0]) if sel and sel[0] in items else None
 
 
 class QueueLogHandler(logging.Handler):
@@ -496,24 +709,53 @@ class App:
         self.q = queue.Queue()
         self.found = []          # devices seen on the network
         self.running = None
+        self.windows = []        # (frame, top colour, bottom colour) to paint with gradients
         root.title("savesync")
         root.configure(bg=PAL["page"])
         root.geometry("920x800")
+
         self._icon = None
-        icon = self.home / "savesync-icon.png"
-        if icon.exists():
+        for name in ("savesync-icon.png",):
+            p = self.home / name
+            if p.exists():
+                try:
+                    self._icon = tk.PhotoImage(file=str(p))
+                except tk.TclError:
+                    self._icon = None
+        dock = self.home / "savesync-dock.png"
+        try:
+            self._dock = tk.PhotoImage(file=str(dock)) if dock.exists() else self._icon
+            if self._dock is not None:
+                root.iconphoto(True, self._dock)
+        except tk.TclError:
+            pass
+
+        # the glove: next to selected rows, on hovered buttons, and as the mouse pointer
+        selector = self.home / "glove-selector.png"
+        pointer = self.home / ("glove-pointer.cur" if IS_WIN else "glove-pointer.png")
+        if not selector.exists() or not pointer.exists():
             try:
-                self._icon = tk.PhotoImage(file=str(icon))
-                root.iconphoto(True, self._icon)
+                write_glove_files(self.home)
+            except (OSError, ValueError):
+                pass
+        self.glove = None
+        if selector.exists():
+            try:
+                self.glove = tk.PhotoImage(file=str(selector))
             except tk.TclError:
-                self._icon = None
+                self.glove = None
+        if pointer.exists():
+            try:
+                root.configure(cursor="@" + str(pointer))
+            except tk.TclError:
+                pass   # this platform can't use an image as the pointer; the arrow stays
 
         base = font.nametofont("TkDefaultFont")
         if IS_WIN and base.cget("size") < 10:
             base.configure(size=10)
         size = base.cget("size")
         self.f_title = base.copy()
-        self.f_title.configure(size=size + 9, weight="bold")
+        self.f_title.configure(size=size + 10, weight="bold")
         self.f_h2 = base.copy()
         self.f_h2.configure(size=size + 2, weight="bold")
         self.f_bold = base.copy()
@@ -527,17 +769,19 @@ class App:
 
         style = ttk.Style(root)
         style.theme_use("clam")
-        style.configure("Treeview", background=PAL["card"], fieldbackground=PAL["card"],
+        style.configure("Treeview", background=PAL["field"], fieldbackground=PAL["field"],
                         foreground=PAL["text"], rowheight=26, borderwidth=0, relief="flat")
-        style.configure("Treeview.Heading", background="#22272C", foreground=PAL["muted"],
+        style.configure("Glove.Treeview", rowheight=max(26, (self.glove.height() + 6) if self.glove else 26))
+        style.configure("Treeview.Heading", background=PAL["heading_bg"], foreground=PAL["heading_fg"],
                         relief="flat", font=self.f_small, padding=(6, 4))
         style.map("Treeview", background=[("selected", PAL["select"])], foreground=[("selected", PAL["text"])])
-        style.map("Treeview.Heading", background=[("active", "#22272C")])
-        style.configure("Vertical.TScrollbar", background=PAL["soft"], troughcolor=PAL["card"],
-                        bordercolor=PAL["card"], arrowcolor=PAL["muted"], lightcolor=PAL["soft"],
-                        darkcolor=PAL["soft"])
-        style.configure("TEntry", fieldbackground="#0F1113", foreground=PAL["text"], insertcolor=PAL["text"],
-                        bordercolor=PAL["border"], lightcolor=PAL["border"], darkcolor=PAL["border"], padding=6)
+        style.map("Treeview.Heading", background=[("active", PAL["heading_bg"])])
+        style.configure("Vertical.TScrollbar", background=PAL["win_mid"], troughcolor=PAL["field"],
+                        bordercolor=PAL["field"], arrowcolor=PAL["muted"], lightcolor=PAL["win_mid"],
+                        darkcolor=PAL["win_mid"])
+        style.configure("TEntry", fieldbackground=PAL["field"], foreground=PAL["text"], insertcolor=PAL["text"],
+                        bordercolor=PAL["border_in"], lightcolor=PAL["border_in"], darkcolor=PAL["border_in"],
+                        padding=6)
 
         ss.log.setLevel(logging.INFO)
         ss.log.addHandler(QueueLogHandler(self.q))
@@ -595,6 +839,7 @@ class App:
     def clear(self):
         for w in self.body.winfo_children():
             w.destroy()
+        self.windows = []
 
     def show(self):
         self.clear()
@@ -606,62 +851,80 @@ class App:
     # ------------------------------------------------------------- pieces
 
     def header(self, parent, title, subtitle):
-        """Gradient band with the icon, a title and a status line. Returns (canvas, status_item)."""
+        """The top band: blue gradient with the icon, a title and a status line. Returns (canvas, status item)."""
         tk = self.tk
-        c = tk.Canvas(parent, height=104, highlightthickness=0, borderwidth=0, bg=PAL["indigo"])
+        c = tk.Canvas(parent, height=104, highlightthickness=0, borderwidth=0, bg=PAL["page"])
         c.pack(fill="x")
 
         def paint(event=None):
-            c.delete("bg")
+            c.delete("grad")
             w = c.winfo_width() or 900
-            for x in range(0, w, 4):
-                c.create_rectangle(x, 0, x + 4, 104, fill=blend(PAL["head_a"], PAL["head_b"], x / w),
-                                   outline="", tags="bg")
-            c.tag_lower("bg")
+            gradient_box(c, 0, 0, w, 100, 0, [PAL["win_top"], PAL["win_bottom"]], vertical=True)
+            c.create_line(0, 100, w, 100, fill=PAL["border_out"], width=2, tags="grad")
+            c.create_line(0, 102, w, 102, fill=PAL["border_in"], width=1, tags="grad")
+            c.tag_lower("grad")
         c.bind("<Configure>", paint)
         paint()
         x = 24
         if self._icon is not None:
             self._icon_small = self._icon.subsample(max(1, self._icon.width() // 56))
-            c.create_image(x, 52, image=self._icon_small, anchor="w")
+            c.create_image(x, 50, image=self._icon_small, anchor="w")
             x += 72
-        c.create_text(x, 40, text=title, fill=PAL["ink"], font=self.f_title, anchor="w")
-        status = c.create_text(x, 70, text=subtitle, fill="#1F3A33", font=self.f_bold, anchor="w")
+        shadow_text(c, x, 38, title, self.f_title)
+        _, status = shadow_text(c, x, 70, subtitle, self.f_bold)
         return c, status
 
-    def card(self, parent, title, accent, expand=False):
-        """A white box with a coloured stripe. Returns (content frame, button row)."""
+    def bordered(self, parent, bg=None):
+        """A frame with the light-outside, dark-inside double border."""
         tk = self.tk
-        outer = tk.Frame(parent, bg=PAL["card"], highlightbackground=PAL["border"], highlightthickness=1)
-        outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 10))
-        tk.Frame(outer, bg=accent, width=5).pack(side="left", fill="y")
-        inner = tk.Frame(outer, bg=PAL["card"], padx=14, pady=8)
-        inner.pack(side="left", fill="both", expand=True)
-        tk.Label(inner, text=title, bg=PAL["card"], fg=PAL["text"], font=self.f_h2, anchor="w").pack(fill="x")
-        row = tk.Frame(inner, bg=PAL["card"])
-        row.pack(side="bottom", fill="x", pady=(8, 0))   # packed first, so it's never pushed off
-        return inner, row
+        outer = tk.Frame(parent, bg=PAL["border_out"], padx=2, pady=2)
+        inner = tk.Frame(outer, bg=PAL["border_in"], padx=1, pady=1)
+        inner.pack(fill="both", expand=True)
+        content = tk.Frame(inner, bg=bg or PAL["win_mid"])
+        content.pack(fill="both", expand=True)
+        content.pack_target = outer
+        return content
 
-    def _tree(self, parent, cols, height):
-        tk, ttk = self.tk, self.ttk
-        frame = tk.Frame(parent, bg=PAL["card"], highlightbackground=PAL["border"], highlightthickness=1)
-        frame.pack(fill="x", pady=(8, 0))
-        tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings", height=height,
-                            selectmode="browse")
-        for key, title, width in cols:
-            tree.heading(key, text=title, anchor="w")
-            tree.column(key, width=width, minwidth=50, anchor="w", stretch=key in ("folder", "games", "note"))
-        tree.tag_configure("muted", foreground=PAL["muted"])
-        tree.tag_configure("bad", foreground=PAL["coral"])
-        tree.pack(side="left", fill="x", expand=True)
-        sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        sb.pack(side="right", fill="y")
-        tree.configure(yscrollcommand=sb.set)
-        return tree
+    def card(self, parent, title, accent=None, expand=False):
+        """A menu window: double border, gradient inside. Returns (content frame, button row)."""
+        tk = self.tk
+        content = self.bordered(parent)
+        content.pack_target.pack(fill="both" if expand else "x", expand=expand, pady=(0, 10))
+        content.configure(padx=12, pady=8)
+        tk.Label(content, text=title, bg=PAL["win_mid"], fg=PAL["text"], font=self.f_h2, anchor="w").pack(fill="x")
+        row = tk.Frame(content, bg=PAL["win_mid"])
+        row.pack(side="bottom", fill="x", pady=(8, 0))   # packed first, so it's never pushed off
+        self.windows.append(content)
+        return content, row
+
+    def paint_windows(self):
+        """Give each window its top-to-bottom gradient by tinting every flat widget inside it."""
+        self.root.update_idletasks()
+        for win in list(self.windows):
+            if not win.winfo_exists():
+                self.windows.remove(win)
+                continue
+            top, height = win.winfo_rooty(), max(1, win.winfo_height())
+            stack = [win]
+            while stack:
+                w = stack.pop()
+                cls = w.winfo_class()
+                if cls in ("Frame", "Label", "Canvas"):
+                    mid = w.winfo_rooty() - top + w.winfo_height() / 2
+                    color = blend(PAL["win_top"], PAL["win_bottom"], mid / height)
+                    try:
+                        w.configure(bg=color)
+                    except self.tk.TclError:
+                        pass
+                    if cls == "Frame":
+                        stack.extend(w.winfo_children())
+
+    def btn(self, parent, text, cmd, kind="secondary", font=None, small=False):
+        return Button(parent, text, cmd, kind, font, small=small, glove=self.glove)
 
     def note(self, parent, text, fg=None):
         tk = self.tk
-        lbl = tk.Label(parent, text=text, bg=PAL["card"], fg=fg or PAL["muted"], justify="left",
+        lbl = tk.Label(parent, text=text, bg=PAL["win_mid"], fg=fg or PAL["muted"], justify="left",
                        anchor="w", wraplength=800)
         lbl.pack(fill="x", pady=(4, 0))
         return lbl
@@ -670,22 +933,21 @@ class App:
 
     def build_setup(self):
         tk, ttk = self.tk, self.ttk
-        self.header(self.body, "Welcome to savesync",
-                    "Your game saves, the same on every device in the house.")
+        self.header(self.body, "Welcome to savesync", "Your game saves, the same on every device in the house.")
         page = tk.Frame(self.body, bg=PAL["page"], padx=24, pady=20)
         page.pack(fill="both", expand=True)
-        inner, row = self.card(page, "Set up this computer", PAL["blue"])
+        inner, row = self.card(page, "Set up this computer")
         self.note(inner, "Give this computer a name. Then paste the pairing code from a device you've "
-                         "already set up, or leave it empty to start a new group and get a code.")
-        form = tk.Frame(inner, bg=PAL["card"])
+                         "already set up, or leave it empty to start a new group and get a code.", PAL["text"])
+        form = tk.Frame(inner, bg=PAL["win_mid"])
         form.pack(fill="x", pady=(12, 4))
-        tk.Label(form, text="This computer's name", bg=PAL["card"], fg=PAL["text"]).grid(row=0, column=0, sticky="w", pady=6)
+        tk.Label(form, text="This computer's name", bg=PAL["win_mid"], fg=PAL["text"]).grid(row=0, column=0, sticky="w", pady=6)
         name = tk.StringVar(value=ss.default_device_name())
         ttk.Entry(form, textvariable=name, width=34).grid(row=0, column=1, sticky="w", padx=12)
-        tk.Label(form, text="Pairing code", bg=PAL["card"], fg=PAL["text"]).grid(row=1, column=0, sticky="w", pady=6)
+        tk.Label(form, text="Pairing code", bg=PAL["win_mid"], fg=PAL["text"]).grid(row=1, column=0, sticky="w", pady=6)
         code = tk.StringVar()
         ttk.Entry(form, textvariable=code, width=34, font=self.f_code).grid(row=1, column=1, sticky="w", padx=12)
-        tk.Label(form, text="looks like  H8NB-86K6-ZK4U-M8CC", bg=PAL["card"], fg=PAL["muted"],
+        tk.Label(form, text="looks like  H8NB-86K6-ZK4U-M8CC", bg=PAL["win_mid"], fg=PAL["muted"],
                  font=self.f_small).grid(row=2, column=1, sticky="w", padx=12)
 
         def go():
@@ -700,7 +962,8 @@ class App:
                                     parent=self.root)
             self.show()
             self.bg(lambda: self.cli(ss.cmd_install_autostart), lambda _: self.refresh_status())
-        Button(row, "Set up and start syncing", go, "primary", self.f_bold).pack(side="left")
+        self.btn(row, "Set up and start syncing", go, "primary", self.f_bold).pack(side="left")
+        self.paint_windows()
 
     # ------------------------------------------------------------- main window
 
@@ -708,9 +971,10 @@ class App:
         tk = self.tk
         cfg = self.config()
         self.head, self.status_item = self.header(self.body, cfg.device_name, "Checking…")
-        self.head_btn = Button(self.head, "…", self.toggle_running, "header", self.f_bold, bg=PAL["head_a"])
-        self.head_btn_item = self.head.create_window(0, 52, window=self.head_btn.canvas, anchor="e")
-        self.head.bind("<Configure>", lambda e: self.head.coords(self.head_btn_item, e.width - 24, 52), add="+")
+        self.head_btn = Button(self.head, "…", self.toggle_running, "header", self.f_bold,
+                               bg=blend(PAL["win_top"], PAL["win_bottom"], 0.5), glove=self.glove)
+        self.head_btn_item = self.head.create_window(0, 50, window=self.head_btn.canvas, anchor="e")
+        self.head.bind("<Configure>", lambda e: self.head.coords(self.head_btn_item, e.width - 24, 50), add="+")
 
         page = tk.Frame(self.body, bg=PAL["page"], padx=20, pady=16)
         page.pack(fill="both", expand=True)
@@ -719,41 +983,41 @@ class App:
         bar = tk.Frame(page, bg=PAL["page"])
         bar.pack(side="bottom", fill="x", pady=(2, 0))
         tk.Label(bar, text="Pairing code", bg=PAL["page"], fg=PAL["muted"]).pack(side="left")
-        tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["cyan"], font=self.f_code).pack(side="left", padx=(8, 6))
-        Button(bar, "Copy", self.copy_code, "secondary", small=True).pack(side="left")
-        Button(bar, "Open log file", self.open_log, "ghost").pack(side="right")
-        Button(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
+        tk.Label(bar, text=cfg.code, bg=PAL["page"], fg=PAL["accent"], font=self.f_code).pack(side="left", padx=(8, 6))
+        self.btn(bar, "Copy", self.copy_code, small=True).pack(side="left")
+        self.btn(bar, "Open log file", self.open_log, "ghost").pack(side="right")
+        self.btn(bar, "Sync now", self.sync_now, "primary", self.f_bold).pack(side="right", padx=(0, 8))
 
         # Games
-        inner, row = self.card(page, "\U0001F3AE  Games being synced", PAL["mint"])
-        Button(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
-        Button(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
-        Button(row, "Remove", self.remove_game, "danger").pack(side="left")
-        self.games = self._tree(inner, (("game", "Game", 150), ("folder", "Save folder", 430),
-                                        ("files", "Saves", 60), ("changed", "Last changed", 130)), 3)
+        inner, row = self.card(page, "\U0001F3AE  Games being synced")
+        self.btn(row, "Add game…", self.add_game, "primary", self.f_bold).pack(side="left")
+        self.btn(row, "Open save folder", self.open_game_folder).pack(side="left", padx=8)
+        self.btn(row, "Remove", self.remove_game, "danger").pack(side="left")
+        self.games = GloveList(self, inner, 3, (("game", "Game", 150), ("folder", "Save folder", 400),
+                                                ("files", "Saves", 60), ("changed", "Last changed", 130)))
 
         # Vault
-        inner, self.vault_buttons = self.card(page, "\U0001F5C4  Save Vault", PAL["coral"])
+        inner, self.vault_buttons = self.card(page, "\U0001F5C4  Save Vault")
         self.vault_text = self.note(inner, "", PAL["text"])
 
         # Devices
-        inner, row = self.card(page, "\U0001F4E1  Other devices", PAL["cyan"])
-        Button(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
-        Button(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
-        self.devices_note = tk.Label(row, text="", bg=PAL["card"], fg=PAL["muted"], font=self.f_small)
+        inner, row = self.card(page, "\U0001F4E1  Other devices")
+        self.btn(row, "Add a device…", self.add_device, "primary", self.f_bold).pack(side="left")
+        self.btn(row, "Look again", self.refresh_devices).pack(side="left", padx=8)
+        self.devices_note = tk.Label(row, text="", bg=PAL["win_mid"], fg=PAL["muted"], font=self.f_small)
         self.devices_note.pack(side="left", padx=4)
-        self.devices = self._tree(inner, (("name", "Name", 170), ("kind", "Type", 80),
-                                          ("addr", "Address", 180), ("games", "Games", 330)), 2)
+        self.devices = GloveList(self, inner, 2, (("name", "Name", 170), ("kind", "Type", 80),
+                                                  ("addr", "Address", 180), ("games", "Games", 300)))
 
         # Activity: the sync log, live.
-        inner, _ = self.card(page, "\U0001F4DD  Activity", PAL["cream"], expand=True)
-        box = tk.Frame(inner, bg=PAL["log_bg"])
-        box.pack(fill="both", expand=True, pady=(8, 0))
+        inner, _ = self.card(page, "\U0001F4DD  Activity", expand=True)
+        box = self.bordered(inner, PAL["log_bg"])
+        box.pack_target.pack(fill="both", expand=True, pady=(8, 0))
         self.activity = tk.Text(box, height=4, wrap="word", borderwidth=0, highlightthickness=0,
                                 padx=10, pady=8, font=self.f_mono, bg=PAL["log_bg"], fg=PAL["log_fg"],
                                 insertbackground=PAL["log_fg"], selectbackground=PAL["select"])
-        for tag, color in (("dim", PAL["log_dim"]), ("time", PAL["log_dim"]), ("in", PAL["mint"]),
-                           ("out", PAL["cyan"]), ("del", PAL["coral"]), ("bad", "#FF7A6B")):
+        for tag, color in (("dim", PAL["log_dim"]), ("time", PAL["log_dim"]), ("in", PAL["ok"]),
+                           ("out", PAL["accent"]), ("del", PAL["warn"]), ("bad", PAL["bad"])):
             self.activity.tag_configure(tag, foreground=color)
         sb = self.ttk.Scrollbar(box, orient="vertical", command=self.activity.yview)
         self.activity.configure(yscrollcommand=sb.set)
@@ -770,6 +1034,9 @@ class App:
         self.refresh_devices()
         self._tail_log()
         self._tick()
+        self.paint_windows()
+        self._resize_job = None
+        self.root.bind("<Configure>", self._on_resize, add="+")
 
         # Never let the window be smaller than its contents.
         self.root.update_idletasks()
@@ -778,6 +1045,13 @@ class App:
         self.root.minsize(w, h)
         if self.root.winfo_width() < w or self.root.winfo_height() < h:
             self.root.geometry(f"{max(w, self.root.winfo_width())}x{max(h, self.root.winfo_height())}")
+
+    def _on_resize(self, event):
+        if event.widget is not self.root:
+            return
+        if self._resize_job:
+            self.root.after_cancel(self._resize_job)
+        self._resize_job = self.root.after(150, self.paint_windows)
 
     def _tick(self):
         if not self.body.winfo_exists():
@@ -844,23 +1118,25 @@ class App:
     def refresh_games(self):
         gf = ss.load_gamefinder()
         cfg = self.config()
-        sel = self.games.selection()
-        self.games.delete(*self.games.get_children())
+        tree = self.games.tree
+        sel = tree.selection()
+        self.games.clear()
         for name, folder in sorted(cfg.games.items()):
             if folder.root.is_dir():
                 stats = [st for _, _, st in folder._walk()]
                 newest = max((st.st_mtime for st in stats), default=0)
-                self.games.insert("", "end", iid=name, values=(
+                self.games.add("", iid=name, values=(
                     name, gf.pretty(folder.root), len(stats), gf.ago(newest) if newest else "no saves yet"))
             else:
-                self.games.insert("", "end", iid=name, tags=("bad",),
-                                  values=(name, gf.pretty(folder.root), "", "folder missing"))
+                self.games.add("", iid=name, tags=("bad",),
+                               values=(name, gf.pretty(folder.root), "", "folder missing"))
         if not cfg.games:
-            self.games.insert("", "end", iid="", tags=("muted",),
-                              values=("", "No games yet. Click Add game… and search for one.", "", ""))
+            self.games.add("", iid="", tags=("muted",),
+                           values=("", "No games yet. Click Add game… and search for one.", "", ""))
         for iid in sel:
-            if self.games.exists(iid):
-                self.games.selection_set(iid)
+            if tree.exists(iid):
+                tree.selection_set(iid)
+        self.games.point()
 
     def refresh_status(self):
         def check():
@@ -878,12 +1154,16 @@ class App:
                 return
             self.running = running
             if running:
-                self.head.itemconfigure(self.status_item, text="●  Syncing in the background", fill="#0B4A33")
+                self.set_status("●  Syncing in the background", PAL["ok"])
                 self.head_btn.set_text("Turn off")
             else:
-                self.head.itemconfigure(self.status_item, text="○  Not running — click Turn on", fill="#8A1E0C")
+                self.set_status("○  Not running — click Turn on", PAL["bad"])
                 self.head_btn.set_text("Turn on")
         self.bg(check, show, lambda e: None)
+
+    def set_status(self, text, color):
+        self.head.itemconfigure(self.status_item, text=text, fill=color)
+        self.head.itemconfigure(self.status_item - 1, text=text)   # its shadow
 
     def refresh_devices(self):
         def look():
@@ -903,14 +1183,14 @@ class App:
             return found, rows
 
         def show(result):
-            if not self.devices.winfo_exists():
+            if not self.devices.tree.winfo_exists():
                 return
             self.found, rows = result
-            self.devices.delete(*self.devices.get_children())
+            self.devices.clear()
             for values, tag in rows:
-                self.devices.insert("", "end", values=values, tags=(tag,) if tag else ())
+                self.devices.add("", values=values, tags=(tag,) if tag else ())
             if not rows:
-                self.devices.insert("", "end", tags=("muted",), values=(
+                self.devices.add("", tags=("muted",), values=(
                     "Nobody here yet", "", "", "Click Add a device… to set up your PC or another computer."))
             self.devices_note.configure(text=f"{len(rows)} found" if rows else "")
             self.refresh_vault()
@@ -923,7 +1203,7 @@ class App:
         row = self.vault_buttons
 
         def btn(text, cmd, kind="secondary"):
-            Button(row, text, cmd, kind, self.f_bold if kind == "primary" else None).pack(side="left", padx=(0, 8))
+            self.btn(row, text, cmd, kind, self.f_bold if kind == "primary" else None).pack(side="left", padx=(0, 8))
         if cfg.vault_mode == "host" and cfg.vault:
             self.vault_text.configure(text=f"The vault lives on this computer, in {cfg.vault.root}. "
                                            f"Your other devices sync through it, so keep this one on.")
@@ -951,6 +1231,7 @@ class App:
                                                "or a Raspberry Pi) that always holds the newest saves.")
             btn("Keep the vault on this computer", self.vault_host, "primary")
             btn("Connect to a vault by address…", self.vault_connect)
+        self.root.after_idle(self.paint_windows)
 
     # ------------------------------------------------------------- actions
 
@@ -970,7 +1251,7 @@ class App:
             self.bg(lambda: self.cli(ss.cmd_uninstall_autostart), lambda _: self.refresh_status())
         else:
             self.bg(lambda: self.cli(ss.cmd_install_autostart), lambda _: self.refresh_status())
-        self.head.itemconfigure(self.status_item, text="Working…", fill="#1F3A33")
+        self.set_status("Working…", PAL["text"])
 
     def add_game(self):
         AddGameDialog(self)
@@ -979,7 +1260,7 @@ class App:
         AddDeviceDialog(self)
 
     def selected_game(self):
-        sel = [s for s in self.games.selection() if s]
+        sel = [s for s in self.games.tree.selection() if s]
         return sel[0] if sel else None
 
     def remove_game(self):
@@ -1057,7 +1338,7 @@ class App:
 
 
 class Dialog:
-    """A themed pop-up window: header band plus a page area."""
+    """A themed pop-up window: top band plus a page area."""
 
     def __init__(self, app: App, title, subtitle, size):
         import tkinter as tk
@@ -1078,23 +1359,16 @@ class Dialog:
         lbl.pack(fill="x", pady=pady)
         return lbl
 
-    def listbox(self, parent, height):
-        tk = self.tk
-        frame = tk.Frame(parent, bg=PAL["card"], highlightbackground=PAL["border"], highlightthickness=1)
-        frame.pack(fill="x")
-        lb = tk.Listbox(frame, height=height, exportselection=False, bg=PAL["card"], fg=PAL["text"],
-                        selectbackground=PAL["select"], selectforeground=PAL["text"], borderwidth=0,
-                        highlightthickness=0, activestyle="none")
-        lb.pack(fill="x", padx=6, pady=4)
-        return lb
+    def done(self):
+        self.app.paint_windows()
 
 
 class AddDeviceDialog(Dialog):
     def __init__(self, app: App):
-        super().__init__(app, "Add a device", "Get your PC, laptop or Raspberry Pi syncing too.", "820x560")
+        super().__init__(app, "Add a device", "Get your PC, laptop or Raspberry Pi syncing too.", "820x580")
         tk = self.tk
         code = app.config().code
-        inner, row = app.card(self.page, "On the other computer", PAL["blue"])
+        inner, row = app.card(self.page, "On the other computer")
         steps = [
             ("1.", f"Get savesync onto it: download it from {REPO_URL} (Code > Download ZIP), "
                    f"or copy this computer's copy from {app.home}."),
@@ -1107,65 +1381,67 @@ class AddDeviceDialog(Dialog):
             ("3.", "Paste this pairing code when it asks:"),
         ]
         for n, text in steps:
-            r = tk.Frame(inner, bg=PAL["card"])
+            r = tk.Frame(inner, bg=PAL["win_mid"])
             r.pack(fill="x", pady=3)
-            tk.Label(r, text=n, bg=PAL["card"], fg=PAL["cyan"], font=app.f_bold, width=3, anchor="nw").pack(side="left")
-            tk.Label(r, text=text, bg=PAL["card"], fg=PAL["text"], justify="left", anchor="w", wraplength=700).pack(side="left", fill="x")
-        r = tk.Frame(inner, bg=PAL["card"])
+            tk.Label(r, text=n, bg=PAL["win_mid"], fg=PAL["accent"], font=app.f_bold, width=3, anchor="nw").pack(side="left")
+            tk.Label(r, text=text, bg=PAL["win_mid"], fg=PAL["text"], justify="left", anchor="w", wraplength=700).pack(side="left", fill="x")
+        r = tk.Frame(inner, bg=PAL["win_mid"])
         r.pack(fill="x", pady=(6, 2), padx=(30, 0))
-        tk.Label(r, text=code, bg=PAL["select"], fg=PAL["cyan"], font=app.f_code, padx=12, pady=6).pack(side="left")
-        Button(r, "Copy code", app.copy_code, "primary", app.f_bold).pack(side="left", padx=10)
+        tk.Label(r, text=code, bg=PAL["field"], fg=PAL["accent"], font=app.f_code, padx=12, pady=6).pack(side="left")
+        app.btn(r, "Copy code", app.copy_code, "primary", app.f_bold).pack(side="left", padx=10)
         self.label(inner, "4.  Search for the same games there and keep the same names. Within a minute it "
                           "shows up in this window under Other devices.", pady=(10, 2))
         self.label(inner, "If it doesn't appear: both computers must be on the same wifi, and on Windows "
                           "the network must be set to Private. You can also use Connect to a vault by "
                           "address… with the other computer's IP address (its setup prints it).",
                    fg=PAL["muted"], pady=(6, 4))
-        Button(row, "Show the savesync files", lambda: open_path(app.home)).pack(side="left")
-        Button(self.buttons, "Done", self.win.destroy, "primary", app.f_bold).pack(side="right")
+        app.btn(row, "Show the savesync files", lambda: open_path(app.home)).pack(side="left")
+        app.btn(self.buttons, "Done", self.win.destroy, "primary", app.f_bold).pack(side="right")
+        self.done()
 
 
 class AddGameDialog(Dialog):
     def __init__(self, app: App):
-        super().__init__(app, "Add a game", "Search, pick the game, check its save folder, done.", "820x640")
+        super().__init__(app, "Add a game", "Search, pick the game, check its save folder, done.", "820x660")
         tk = self.tk
         self.gf = ss.load_gamefinder()
         self.games, self.cands, self.known = [], [], []
         self.chosen_folder = None
 
-        inner, _ = app.card(self.page, "\U0001F50D  Search for a game on this computer", PAL["blue"])
-        srow = tk.Frame(inner, bg=PAL["card"])
+        inner, _ = app.card(self.page, "\U0001F50D  Search for a game on this computer")
+        srow = tk.Frame(inner, bg=PAL["win_mid"])
         srow.pack(fill="x", pady=(8, 0))
         self.term = tk.StringVar()
         entry = app.ttk.Entry(srow, textvariable=self.term, font=app.f_h2)
         entry.pack(side="left", fill="x", expand=True)
         entry.bind("<Return>", lambda e: self.search())
         entry.focus_set()
-        Button(srow, "Search", self.search, "primary", app.f_bold).pack(side="left", padx=(8, 0))
+        app.btn(srow, "Search", self.search, "primary", app.f_bold).pack(side="left", padx=(8, 0))
         self.hint = self.label(inner, "Type part of the name, like “morrowind” or “stardew”.",
                                fg=PAL["muted"], pady=(6, 0))
 
-        inner, _ = app.card(self.page, "1.  Pick the game", PAL["green"])
-        self.game_list = self.listbox(inner, 5)
-        self.game_list.bind("<<ListboxSelect>>", lambda e: self.pick_game())
+        inner, _ = app.card(self.page, "1.  Pick the game")
+        self.game_list = GloveList(app, inner, 4)
+        self.game_list.on_select = self.pick_game
 
-        inner, frow = app.card(self.page, "2.  Pick the folder with its saves", PAL["amber"])
-        self.folder_list = self.listbox(inner, 4)
-        self.folder_list.bind("<<ListboxSelect>>", lambda e: setattr(self, "chosen_folder", None))
+        inner, frow = app.card(self.page, "2.  Pick the folder with its saves")
+        self.folder_list = GloveList(app, inner, 3)
+        self.folder_list.on_select = lambda: setattr(self, "chosen_folder", None)
         self.folder_hint = self.label(inner, "", fg=PAL["muted"], pady=(6, 0))
-        Button(frow, "Choose a folder myself…", self.choose_folder).pack(side="left")
+        app.btn(frow, "Choose a folder myself…", self.choose_folder).pack(side="left")
 
-        inner, _ = app.card(self.page, "3.  Name it", PAL["purple"])
-        nrow = tk.Frame(inner, bg=PAL["card"])
+        inner, _ = app.card(self.page, "3.  Name it")
+        nrow = tk.Frame(inner, bg=PAL["win_mid"])
         nrow.pack(fill="x", pady=(8, 0))
         self.name = tk.StringVar()
         app.ttk.Entry(nrow, textvariable=self.name, width=28, font=app.f_bold).pack(side="left")
         self.known_label = tk.Label(nrow, text="Use the same name on every device so they sync together.",
-                                    bg=PAL["card"], fg=PAL["muted"], font=app.f_small)
+                                    bg=PAL["win_mid"], fg=PAL["muted"], font=app.f_small)
         self.known_label.pack(side="left", padx=10)
 
-        Button(self.buttons, "Add this game", self.add, "primary", app.f_bold).pack(side="right")
-        Button(self.buttons, "Cancel", self.win.destroy).pack(side="right", padx=8)
+        app.btn(self.buttons, "Add this game", self.add, "primary", app.f_bold).pack(side="right")
+        app.btn(self.buttons, "Cancel", self.win.destroy).pack(side="right", padx=8)
+        self.done()
 
         def got_known(names):
             self.known = names
@@ -1178,8 +1454,8 @@ class AddGameDialog(Dialog):
         if len(self.gf.norm(term)) < 2:
             self.hint.configure(text="Type at least two letters of the game's name.")
             return
-        self.game_list.delete(0, "end")
-        self.folder_list.delete(0, "end")
+        self.game_list.clear()
+        self.folder_list.clear()
         self.hint.configure(text="Searching…")
 
         def run():
@@ -1191,22 +1467,21 @@ class AddGameDialog(Dialog):
                 return
             self.games = games
             for g in games:
-                self.game_list.insert("end", f"  {g.name}    [{g.source}]")
+                self.game_list.add(f"{g.name}    [{g.source}]")
             if games:
                 self.hint.configure(text=f"{len(games)} match{'es' if len(games) != 1 else ''}.")
-                self.game_list.selection_set(0)
-                self.pick_game()
+                self.game_list.select(0)
             else:
                 self.hint.configure(text=f"No installed games match “{term}”. Try a shorter part of the "
                                          f"name, or choose the folder yourself below.")
         self.app.bg(run, show)
 
     def pick_game(self):
-        sel = self.game_list.curselection()
-        if not sel:
+        idx = self.game_list.current()
+        if idx is None or idx >= len(self.games):
             return
-        game = self.games[sel[0]]
-        self.folder_list.delete(0, "end")
+        game = self.games[idx]
+        self.folder_list.clear()
         self.folder_hint.configure(text=f"Looking for {game.name}'s saves…")
         suggestion = ss.slugify(game.name)
         for n in self.known:
@@ -1221,9 +1496,9 @@ class AddGameDialog(Dialog):
             self.cands = cands
             self.chosen_folder = None
             for c in cands:
-                self.folder_list.insert("end", "  " + c.describe().replace("\n     ", "   —   "))
+                self.folder_list.add(c.describe().replace("\n     ", "   —   "))
             if cands:
-                self.folder_list.selection_set(0)
+                self.folder_list.select(0)
                 self.folder_hint.configure(text="The first one is the best match. Check that the number of "
                                                 "saves and the date look right.")
             else:
@@ -1236,10 +1511,10 @@ class AddGameDialog(Dialog):
         from tkinter import filedialog
         path = filedialog.askdirectory(parent=self.win, title="Choose the folder with the saves")
         if path:
+            self.folder_list.clear()
+            self.folder_list.add(self.gf.pretty(path) + "   —   chosen by you")
+            self.folder_list.select(0)
             self.chosen_folder = Path(path)
-            self.folder_list.delete(0, "end")
-            self.folder_list.insert("end", "  " + self.gf.pretty(path) + "   —   chosen by you")
-            self.folder_list.selection_set(0)
             if not self.name.get():
                 self.name.set(ss.slugify(Path(path).name))
 
@@ -1252,10 +1527,10 @@ class AddGameDialog(Dialog):
         if self.chosen_folder:
             folder = self.chosen_folder
         else:
-            sel = self.folder_list.curselection()
-            if not sel or not self.cands:
+            idx = self.folder_list.current()
+            if idx is None or not self.cands:
                 return messagebox.showerror("savesync", "Pick a save folder first.", parent=self.win)
-            folder = self.cands[sel[0]].path
+            folder = self.cands[idx].path
         cfg = self.app.config()
         old = cfg.raw.get("games", {}).get(name)
         if old and ss.expand_path(old) != folder:
