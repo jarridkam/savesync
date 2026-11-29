@@ -35,6 +35,7 @@ import savesync as ss  # noqa: E402
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 APP_NAME = "savesync"
+REPO_URL = "https://github.com/jarridkam/savesync"
 
 
 def open_path(path):
@@ -962,8 +963,8 @@ class AddDeviceDialog(Dialog):
         code = app.config().code
         inner, row = app.card(self.page, "On the other computer", PAL["blue"])
         steps = [
-            ("1.", f"Copy the savesync folder to it. This computer's copy is in {app.home} "
-                   f"(the files savesync.py, gamefinder.py, savesync_app.py and setup-windows.bat)."),
+            ("1.", f"Get savesync onto it: download it from {REPO_URL} (Code > Download ZIP), "
+                   f"or copy this computer's copy from {app.home}."),
             ("2.", "Windows: install Python from python.org and tick “Add python.exe to PATH”. "
                    "Then double-click setup-windows.bat."),
             ("", "Mac or Linux: open a terminal in that folder and run\n"

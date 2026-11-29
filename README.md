@@ -18,6 +18,12 @@ on any save you make reaches your other devices within about 30 seconds.
 OpenMW saves only load if both devices have the same mod list. This USB stick
 setup takes care of that.
 
+## Get it
+
+Download the latest version from https://github.com/jarridkam/savesync (green **Code**
+button > **Download ZIP**), or `git clone https://github.com/jarridkam/savesync.git`.
+Unzip it anywhere; setup copies what it needs into `~/.savesync`.
+
 ## Setup
 
 You need Python 3.8 or newer on each device.
