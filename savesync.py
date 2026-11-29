@@ -1765,8 +1765,12 @@ def setup_openmw_mods(home, mods=None, cfg_file=None, base=None, name="openmw-mo
         out.append("This device will take the mod list from your other devices; openmw.cfg is "
                    "updated once their mods have arrived (the old one is kept as a .bak file).")
     others = [e["path"] for e in mine["data"] if "path" in e]
-    if others:
-        out.append("Not synced (outside the mods folder): " + "; ".join(others))
+    if others and n_mods:
+        shown = "; ".join(others[:3]) + (f" and {len(others) - 3} more" if len(others) > 3 else "")
+        out.append(f"Not synced (outside the mods folder): {shown}")
+    elif others:
+        out.append(f"This device's current {len(others)} mod folder(s) are outside {root}; they'll be "
+                   f"replaced by the shared mod list's folders in openmw.cfg once those arrive.")
     n_files, n_bytes = folder_size(root)
     if n_bytes > SLOW_SCAN_BYTES:
         out.append(f"The first scan of {n_files:,} files ({n_bytes / 1e9:.1f} GB) runs in the background and "
