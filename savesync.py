@@ -372,6 +372,33 @@ class Config:
 
 # --------------------------------------------------------------------------- local folders
 
+def real_path(p) -> str:
+    """os.path.realpath without the \\\\?\\ prefix Windows leaves on when the file is being
+    replaced at that very moment (two syncs writing one folder): with it, the path would
+    look like it's on another drive than its own folder."""
+    real = os.path.realpath(p)
+    if os.name == "nt":
+        if real.startswith("\\\\?\\UNC\\"):
+            real = "\\" + real[7:]
+        elif real.startswith("\\\\?\\"):
+            real = real[4:]
+    return real
+
+
+def stage_copy(folder: "Folder", src, dest) -> None:
+    """Put a copy of `src` (a file on this device) at `dest`, a temp path inside `folder`.
+    Mods are hard-linked when both are on the same disk, so a vault kept on the gaming PC
+    doesn't store its mods twice; anything else is copied, since games may rewrite saves
+    in place."""
+    if folder.game == folder.cfg.openmw_game:
+        try:
+            os.link(src, dest)
+            return
+        except OSError:
+            pass
+    shutil.copyfile(src, dest)
+
+
 class Folder:
     """One game's save folder (on this device, or inside a vault)."""
 
@@ -418,11 +445,17 @@ class Folder:
             log.debug("couldn't save hash cache: %s", e)
 
     def reuse_dirs(self):
-        """Folders outside this one that may hold copies of its files (an OpenMW device's
-        mod folders from before mod sync was set up)."""
+        """Folders outside this one that may hold copies of its files: an OpenMW device's
+        mod folders from before mod sync was set up, and, for the vault kept on a device
+        that plays the same game, that device's own folder (so a mod another device sends
+        is linked from here instead of uploaded)."""
         if self.game != self.cfg.openmw_game:
             return []
-        return [Path(d) for d in (self.cfg.openmw or {}).get("reuse") or [] if Path(d).is_dir()]
+        dirs = [Path(d) for d in (self.cfg.openmw or {}).get("reuse") or [] if Path(d).is_dir()]
+        own = self.cfg.games.get(self.game)
+        if own is not None and own.root.is_dir() and os.path.normcase(str(own.root)) != os.path.normcase(str(self.root)):
+            dirs.append(own.root)
+        return dirs
 
     def find_copy(self, sha, size, local=None):
         """A file on this device with exactly this content, to copy instead of downloading:
@@ -635,8 +668,12 @@ class Folder:
                 or any(p in ("", ".", "..") or ignored(p) or WIN_DEVICE_RE.match(p) for p in parts)):
             raise SyncError(f"refusing unsafe path {rel!r}")
         target = self.root.joinpath(*parts)
-        root_real = os.path.realpath(self.root)
-        if os.path.commonpath([root_real, os.path.realpath(target)]) != root_real:
+        try:
+            root_real = real_path(self.root)
+            inside = os.path.commonpath([root_real, real_path(target)]) == root_real
+        except ValueError:          # different drives: certainly not inside
+            inside = False
+        if not inside:
             raise SyncError(f"refusing path outside the save folder: {rel!r}")
         return target
 
@@ -700,7 +737,8 @@ class Folder:
                         f.write(src)
                         f.flush()
                         os.fsync(f.fileno())
-                os.utime(tmp, (mtime, mtime))
+                if os.stat(tmp).st_nlink < 2:   # a hard link already carries its source's time
+                    os.utime(tmp, (mtime, mtime))
                 os.replace(tmp, target)
             finally:
                 if tmp.exists():
@@ -1245,13 +1283,14 @@ class LocalPeer:
         return f.scan(), f.scope()
 
     def fetch(self, game, rel, entry, dest: Path) -> str:
-        shutil.copyfile(self._folder(game).resolve(rel), dest)
+        f = self._folder(game)
+        stage_copy(f, f.resolve(rel), dest)
         return file_sha256(dest)
 
     def send(self, game, rel, src: Path, entry):
         f = self._folder(game)
         tmp = f.temp_path()
-        shutil.copyfile(src, tmp)
+        stage_copy(f, src, tmp)
         apply_put(f, rel, tmp, entry["mtime"], entry["sha256"])
 
     def delete(self, game, rel, sha):
@@ -1427,7 +1466,8 @@ def collect_peers(cfg: Config, found, extra=()):
             continue
         hp = HttpPeer(cfg, p["host"], p["port"], p["name"], p["vault"], p["rev"])
         peers[hp.key] = hp
-    for text in list(cfg.peers) + list(extra):
+    fixed = [] if have_vault else list(cfg.peers)   # with a vault, every save goes through it alone
+    for text in fixed + list(extra):
         host, port = parse_host_port(text, HTTP_PORT)
         peers.setdefault((host, port), HttpPeer(cfg, host, port))
     return peers

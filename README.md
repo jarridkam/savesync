@@ -67,6 +67,12 @@ To browse the vault from your other computers too, share that folder:
 - **Mac:** System Settings > General > Sharing > File Sharing > (i) > add `SaveVault`.
 - **Windows:** right-click `SaveVault` > Properties > Sharing > Share.
 
+With a vault, every device syncs with the vault alone: a save made on one device lands
+in the vault, and the next device picks it up from there, so the two devices never
+have to be on at the same time (only the host does). The host's own saves go into the
+vault on its own disk. When the host also plays with OpenMW mod sync, the mods in the
+vault are hard links to its mods folder, so they take no extra space.
+
 The vault is optional. Without one, devices sync directly with each other whenever
 both are on.
 
@@ -323,9 +329,9 @@ them, or use the port as a way in. In short:
 - **File paths are checked.** A device with the code can only read and write files
   inside the save folders you chose (and inside the vault), never anywhere else. Paths
   with `..`, drive letters or backslashes are refused. One exception: with OpenMW mod
-  sync on, the mod folders your `openmw.cfg` used before setup are also searched for
-  files to reuse, so a device with the code can get a copy of a file from them if it
-  knows that file's SHA-256 hash.
+  sync on, the mod folders your `openmw.cfg` used before setup (and, on a vault host,
+  its own mods folder) are also searched for files to reuse, so a device with the code
+  can get a copy of a file from them if it knows that file's SHA-256 hash.
 - **No surprises in the logs.** Names and text sent by other devices are trimmed to
   printable characters before they're logged or shown.
 
