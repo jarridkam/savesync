@@ -464,7 +464,8 @@ class Folder:
             # No fresh scan (a peer is pushing): the hash cache knows this folder's files
             # without a walk; a stale entry is caught by the size check here and the sha after.
             self._load_hashes()
-            local = {rel: {"sha256": d} for (rel, s_, _), d in self._hashes.items() if s_ == size}
+            # dict() copies in one step; a scan thread may be adding hashes right now
+            local = {rel: {"sha256": d} for (rel, s_, _), d in dict(self._hashes).items() if s_ == size}
         for rel, e in local.items():
             if e["sha256"] == sha:
                 try:
@@ -660,7 +661,7 @@ class Folder:
     def _cached_rest(self, seen):
         """Cache entries not reached yet in this scan (kept when saving part way through)."""
         return {rel: {"size": k_size, "mtime_ns": k_mt, "sha256": d}
-                for (rel, k_size, k_mt), d in self._hashes.items() if rel not in seen}
+                for (rel, k_size, k_mt), d in dict(self._hashes).items() if rel not in seen}
 
     def resolve(self, rel: str) -> Path:
         parts = rel.split("/")
