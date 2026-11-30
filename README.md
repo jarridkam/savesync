@@ -71,7 +71,10 @@ With a vault, every device syncs with the vault alone: a save made on one device
 in the vault, and the next device picks it up from there, so the two devices never
 have to be on at the same time (only the host does). The host's own saves go into the
 vault on its own disk. When the host also plays with OpenMW mod sync, the mods in the
-vault are hard links to its mods folder, so they take no extra space.
+vault are hard links to its mods folder, so they take no extra space. (A file you edit
+in place in that mods folder, say an `.ini`, changes in the vault at the same moment,
+since both names point at the same file; savesync notices on its next scan and sends
+the change on like any other.)
 
 The vault is optional. Without one, devices sync directly with each other whenever
 both are on.
